@@ -62,6 +62,97 @@ class PaymentCheckoutTests(unittest.TestCase):
         self.assertEqual(pedido.itens[0].quantidade, 2)
         self.assertEqual(variacao.estoque, 5)
 
+    def test_checkout_resolves_exact_product_and_size(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=10.0,
+            desconto_percentual=0.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        variacao_p = VariacaoProduto(
+            tamanho=TamanhoEnum.P,
+            estoque=5,
+            produto=produto,
+        )
+        variacao_m = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=0,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, variacao_p, variacao_m])
+        self.session.commit()
+
+        checkout = PagamentoPixCreate(
+            itens=[
+                {
+                    "produto_id": produto.id,
+                    "tamanho": "M",
+                    "quantidade": 1,
+                }
+            ],
+            cpf="52998224725",
+        )
+        with self.assertRaises(HTTPException) as erro:
+            _criar_pedido(checkout, "pix", usuario, self.session)
+
+        self.assertEqual(erro.exception.status_code, 409)
+        self.assertIn("Estoque insuficiente", erro.exception.detail)
+        self.assertEqual(variacao_p.estoque, 5)
+        self.assertEqual(variacao_m.estoque, 0)
+
+    def test_checkout_rejects_mismatched_variation_and_product_size(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=10.0,
+            desconto_percentual=0.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        outro_produto = Produto(
+            time_id=2,
+            nome="Outra camisa",
+            preco=10.0,
+            desconto_percentual=0.0,
+            imagem_capa="outra.png",
+            ativo=True,
+        )
+        variacao = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=5,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, outro_produto, variacao])
+        self.session.commit()
+
+        checkout = PagamentoPixCreate(
+            itens=[
+                {
+                    "variacao_id": variacao.id,
+                    "produto_id": outro_produto.id,
+                    "tamanho": "M",
+                    "quantidade": 1,
+                }
+            ],
+            cpf="52998224725",
+        )
+        with self.assertRaises(HTTPException) as erro:
+            _criar_pedido(checkout, "pix", usuario, self.session)
+
+        self.assertEqual(erro.exception.status_code, 422)
+
     def test_approved_status_decrements_stock_only_once(self):
         usuario = Usuario(
             nome="Ana Silva",

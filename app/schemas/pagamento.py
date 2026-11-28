@@ -1,12 +1,28 @@
 import re
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.db.models import TamanhoEnum
 
 
 class ItemPedidoCreate(BaseModel):
-    variacao_id: int = Field(gt=0)
+    variacao_id: Optional[int] = Field(default=None, gt=0)
+    produto_id: Optional[int] = Field(default=None, gt=0)
+    tamanho: Optional[TamanhoEnum] = None
     quantidade: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def validar_variacao_ou_produto_tamanho(self):
+        tem_variacao = self.variacao_id is not None
+        tem_produto = self.produto_id is not None
+        tem_tamanho = self.tamanho is not None
+
+        if not tem_variacao and not (tem_produto and tem_tamanho):
+            raise ValueError("Informe variacao_id ou o par produto_id e tamanho.")
+        if tem_produto != tem_tamanho:
+            raise ValueError("produto_id e tamanho devem ser informados juntos.")
+        return self
 
 
 class CheckoutBase(BaseModel):

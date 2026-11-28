@@ -148,9 +148,21 @@ Para cartão, envie os mesmos campos e também `token`, `installments` e
 os preços e descontos atuais do banco; não aceite valores enviados pelo cliente.
 O `payment_id` retornado pode ser consultado na rota de status, que só permite
 acesso ao pedido do usuário autenticado. O estoque é decrementado uma única vez
-quando a consulta confirma aprovação. Esta primeira etapa usa consulta ativa do
-frontend; ainda não há webhook para atualizar pedidos quando o cliente sai da
-página.
+quando a consulta confirma aprovação. O checkout mantém consulta ativa como
+redundância; o webhook também atualiza pedidos quando o cliente sai da página.
+
+#### Webhooks de pagamento
+
+Configure `MP_WEBHOOK_SECRET` com a assinatura secreta da aplicação em
+**Suas integrações > Webhooks > Configurar notificações**. Cadastre
+`https://<seu-dominio>/api/webhooks/mercadopago` e habilite os eventos **Order**
+e, se necessário para compatibilidade, **Payment**. O endpoint valida
+`x-signature` e `x-request-id`, consulta o recurso com o Access Token do backend
+e atualiza o pedido de forma idempotente. Não use a chave secreta no frontend.
+
+Para desenvolvimento local, exponha o servidor com um túnel HTTPS e cadastre a
+URL pública terminando em `/api/webhooks/mercadopago`. Não cadastre
+`127.0.0.1` ou `localhost` no painel: o Mercado Pago não consegue acessá-los.
 
 ### Login padrão do lojista (desenvolvimento)
 
@@ -193,6 +205,11 @@ Envie `multipart/form-data` com o campo `arquivo`. A resposta contém `url` e
   "nome": "Camisa Flamengo",
   "preco": 349.9,
   "imagem_url": "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/arquivo.webp",
+  "imagens_galeria": [
+    "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/costas.webp",
+    "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/detalhe.webp"
+  ],
+  "modelo_3d_url": "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/camisa.glb",
   "time_id": 1,
   "descricao": "Camisa oficial",
   "ativo": true,
@@ -204,7 +221,11 @@ Envie `multipart/form-data` com o campo `arquivo`. A resposta contém `url` e
 ```
 
 O backend salva a URL em `produtos.imagem_url` e também em
-`produtos.imagem_capa` para manter o catálogo atual compatível.
+`produtos.imagem_capa` para manter o catálogo atual compatível. A galeria é
+persistida como JSON; `modelo_3d_url` é opcional para integração futura.
+O endpoint público `GET /api/v1/produtos/{produto_id}` retorna a galeria, o link
+3D e todas as variações cadastradas, inclusive tamanhos com `estoque: 0`.
+Atualmente a grade suportada pelo backend é P, M, G e GG.
 
 O cadastro também aceita `desconto_percentual`, com valor entre `0` e `100`.
 O campo é persistido em `produtos.desconto_percentual`; `0` significa que o

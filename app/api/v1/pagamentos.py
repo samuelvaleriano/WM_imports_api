@@ -33,7 +33,48 @@ def _criar_pedido(
 ) -> Pedido:
     quantidades: Dict[int, int] = defaultdict(int)
     for item in dados_checkout.itens:
-        quantidades[item.variacao_id] += item.quantidade
+        if item.variacao_id is not None:
+            variacao = (
+                db.query(VariacaoProduto)
+                .filter(VariacaoProduto.id == item.variacao_id)
+                .with_for_update()
+                .first()
+            )
+        else:
+            variacao = (
+                db.query(VariacaoProduto)
+                .filter(
+                    VariacaoProduto.produto_id == item.produto_id,
+                    VariacaoProduto.tamanho == item.tamanho,
+                )
+                .with_for_update()
+                .first()
+            )
+        if variacao is None:
+            identificacao = (
+                f"variação {item.variacao_id}"
+                if item.variacao_id is not None
+                else f"produto {item.produto_id} no tamanho {item.tamanho.value}"
+            )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Não existe {identificacao}.",
+            )
+        if (
+            item.produto_id is not None
+            and variacao.produto_id != item.produto_id
+        ) or (
+            item.tamanho is not None
+            and variacao.tamanho != item.tamanho
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    "A variação informada não corresponde ao produto e tamanho "
+                    "solicitados."
+                ),
+            )
+        quantidades[variacao.id] += item.quantidade
 
     variacoes: Dict[int, Tuple[VariacaoProduto, Produto, int, float]] = {}
     total = 0.0
@@ -176,6 +217,15 @@ def pagar_com_pix(
         )
 
     pedido.mp_payment_id = str(payment_id)
+    transacoes = pagamento.get("transactions") or {}
+    pagamentos = transacoes.get("payments") if isinstance(transacoes, dict) else None
+    if (
+        isinstance(pagamentos, list)
+        and pagamentos
+        and isinstance(pagamentos[0], dict)
+        and pagamentos[0].get("id")
+    ):
+        pedido.mp_transaction_id = str(pagamentos[0]["id"])
     pedido.status_pagamento = str(pagamento.get("status", "pending"))
     pedido.pix_qr_code = dados_transacao.get("qr_code")
     pedido.pix_qr_code_base64 = dados_transacao.get("qr_code_base64")
@@ -244,6 +294,15 @@ def pagar_com_cartao(
         )
 
     pedido.mp_payment_id = str(payment_id)
+    transacoes = pagamento.get("transactions") or {}
+    pagamentos = transacoes.get("payments") if isinstance(transacoes, dict) else None
+    if (
+        isinstance(pagamentos, list)
+        and pagamentos
+        and isinstance(pagamentos[0], dict)
+        and pagamentos[0].get("id")
+    ):
+        pedido.mp_transaction_id = str(pagamentos[0]["id"])
     pedido.status_pagamento = str(pagamento.get("status", "pending"))
     if pedido.status_pagamento == "approved":
         _baixar_estoque(pedido, db)

@@ -1,10 +1,18 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import or_
 
 from app.db.database import get_db
-from app.db.models import Categoria, Produto, Subcategoria, Time, Usuario, VariacaoProduto
+from app.db.models import (
+    Categoria,
+    Produto,
+    Subcategoria,
+    Time,
+    TamanhoEnum,
+    Usuario,
+    VariacaoProduto,
+)
 from app.schemas.catalog import ProdutoResponse, ProdutoCreate, ProdutoUpdate
 from app.core.security import require_admin
 
@@ -64,6 +72,33 @@ def listar_produtos(
 
     return query.all()
 
+
+@router.get("/{produto_id}", response_model=ProdutoResponse)
+def obter_produto(
+    produto_id: int,
+    db: Session = Depends(get_db),
+) -> Produto:
+    produto = (
+        db.query(Produto)
+        .options(selectinload(Produto.variacoes))
+        .filter(Produto.id == produto_id, Produto.ativo.is_(True))
+        .first()
+    )
+    if produto is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Produto não encontrado.",
+        )
+
+    ordem_tamanhos = {
+        tamanho: indice for indice, tamanho in enumerate(TamanhoEnum)
+    }
+    produto.variacoes.sort(
+        key=lambda variacao: ordem_tamanhos.get(variacao.tamanho, len(ordem_tamanhos))
+    )
+    return produto
+
+
 @router.post("/", response_model=ProdutoResponse, status_code=status.HTTP_201_CREATED)
 def criar_produto(
     produto_data: ProdutoCreate,
@@ -108,6 +143,8 @@ def atualizar_produto(
     variacoes = dados.pop("variacoes", None)
     if "imagem_url" in dados and dados["imagem_url"]:
         dados["imagem_capa"] = dados["imagem_url"]
+    if "imagens_galeria" in dados and dados["imagens_galeria"] is None:
+        dados["imagens_galeria"] = []
 
     for campo, valor in dados.items():
         setattr(produto, campo, valor)

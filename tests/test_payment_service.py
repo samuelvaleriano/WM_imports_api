@@ -9,6 +9,7 @@ from app.services.payment_service import (
     MercadoPagoAPIError,
     MercadoPagoConfigurationError,
     consultar_pagamento,
+    consultar_pagamento_legado,
     criar_pagamento_cartao,
     criar_pagamento_pix,
     validar_configuracao_mp,
@@ -212,6 +213,33 @@ class PaymentServiceTests(unittest.TestCase):
         )
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer TEST-token")
         self.assertEqual(order["status"], "approved")
+
+    def test_payment_webhook_resource_uses_legacy_payments_endpoint(self):
+        response = self._response(
+            {
+                "id": "123456",
+                "external_reference": "12",
+                "status": "approved",
+            },
+            status_code=200,
+        )
+        with patch.dict(
+            os.environ,
+            {"MP_ENVIRONMENT": "test", "MP_ACCESS_TOKEN": "TEST-token"},
+        ):
+            with patch(
+                "app.services.payment_service.requests.get",
+                return_value=response,
+            ) as get:
+                payment = consultar_pagamento_legado("123456")
+
+        args, kwargs = get.call_args
+        self.assertEqual(
+            args[0],
+            "https://api.mercadopago.com/v1/payments/123456",
+        )
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer TEST-token")
+        self.assertEqual(payment["external_reference"], "12")
 
     def test_network_error_raises_api_error(self):
         with patch.dict(
