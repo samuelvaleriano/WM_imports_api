@@ -10,6 +10,7 @@ from app.api.v1.admin import router as admin_router
 from app.api.v1.cep import router as cep_router
 from app.api.v1.produtos import router as produtos_router
 from app.api.v1.pagamentos import router as pagamentos_router
+from app.api.webhooks import router as webhooks_router
 from seed import criar_admin_padrao, sincronizar_catalogo
 
 Base.metadata.create_all(bind=engine)
@@ -35,6 +36,22 @@ if "produtos" in inspect(engine).get_table_names():
                     "desconto_percentual DOUBLE PRECISION NOT NULL DEFAULT 0"
                 )
             )
+    if "imagens_galeria" not in colunas_produto:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE produtos ADD COLUMN IF NOT EXISTS "
+                    "imagens_galeria JSON NOT NULL DEFAULT '[]'"
+                )
+            )
+    if "modelo_3d_url" not in colunas_produto:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE produtos ADD COLUMN IF NOT EXISTS "
+                    "modelo_3d_url VARCHAR(1000)"
+                )
+            )
 if "hero_banners" in inspect(engine).get_table_names():
     colunas_banner = {
         coluna["name"] for coluna in inspect(engine).get_columns("hero_banners")
@@ -55,6 +72,25 @@ if "hero_banners" in inspect(engine).get_table_names():
                         f"{nome_coluna} {tipo_coluna}"
                     )
                 )
+if "pedidos" in inspect(engine).get_table_names():
+    colunas_pedido = {
+        coluna["name"] for coluna in inspect(engine).get_columns("pedidos")
+    }
+    if "mp_transaction_id" not in colunas_pedido:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS "
+                    "mp_transaction_id VARCHAR(100)"
+                )
+            )
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_pedidos_mp_transaction_id "
+                "ON pedidos (mp_transaction_id)"
+            )
+        )
 criar_admin_padrao()
 sincronizar_catalogo()
 
@@ -81,6 +117,7 @@ app.include_router(admin_router, prefix="/api")
 app.include_router(cep_router, prefix="/api/v1")
 app.include_router(produtos_router, prefix="/api/v1")
 app.include_router(pagamentos_router, prefix="/api/v1")
+app.include_router(webhooks_router)
 
 @app.get("/")
 def read_root():

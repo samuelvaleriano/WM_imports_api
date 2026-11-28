@@ -1,5 +1,16 @@
 import enum
-from sqlalchemy import Column, Integer, String, Float, Boolean, ForeignKey, Text, Enum, DateTime
+from sqlalchemy import (
+    JSON,
+    Column,
+    Integer,
+    String,
+    Float,
+    Boolean,
+    ForeignKey,
+    Text,
+    Enum,
+    DateTime,
+)
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from app.db.database import Base
@@ -81,6 +92,8 @@ class Produto(Base):
     desconto_percentual = Column(Float, nullable=False, default=0, server_default="0")
     imagem_capa = Column(String(255), nullable=False)
     imagem_url = Column(String(500), nullable=True)
+    imagens_galeria = Column(JSON, nullable=False, default=list, server_default="[]")
+    modelo_3d_url = Column(String(1000), nullable=True)
     ativo = Column(Boolean, default=True)
 
     time = relationship("Time", back_populates="produtos")
@@ -106,6 +119,7 @@ class Pedido(Base):
     metodo_pagamento = Column(String(20), nullable=False)
     status_pagamento = Column(String(30), nullable=False, default="pending")
     mp_payment_id = Column(String(100), unique=True, nullable=True, index=True)
+    mp_transaction_id = Column(String(100), unique=True, nullable=True, index=True)
     pix_qr_code = Column(Text, nullable=True)
     pix_qr_code_base64 = Column(Text, nullable=True)
     estoque_baixado = Column(Boolean, nullable=False, default=False)

@@ -6,7 +6,9 @@ import requests
 
 
 _ORDERS_URL = "https://api.mercadopago.com/v1/orders"
+_PAYMENTS_URL = "https://api.mercadopago.com/v1/payments"
 _REQUEST_TIMEOUT = 30
+_WEBHOOK_REQUEST_TIMEOUT = 15
 
 
 class MercadoPagoConfigurationError(Exception):
@@ -235,16 +237,57 @@ def criar_pagamento_cartao(
     return _criar_order(dados)
 
 
-def consultar_pagamento(payment_id: str) -> Dict[str, Any]:
+def consultar_order(
+    order_id: str,
+    timeout: int = _WEBHOOK_REQUEST_TIMEOUT,
+) -> Dict[str, Any]:
     access_token = _access_token()
     try:
         resposta = requests.get(
-            f"{_ORDERS_URL}/{payment_id}",
+            f"{_ORDERS_URL}/{order_id}",
             headers={"Authorization": f"Bearer {access_token}"},
-            timeout=_REQUEST_TIMEOUT,
+            timeout=timeout,
         )
     except requests.RequestException as erro:
         raise MercadoPagoAPIError(
             "Não foi possível consultar o pagamento no Mercado Pago."
         ) from erro
-    return _extrair_order(resposta)
+    try:
+        order = resposta.json()
+    except ValueError:
+        order = None
+    if resposta.status_code != 200 or not isinstance(order, dict):
+        raise MercadoPagoAPIError(
+            _mensagem_erro_provedor(resposta.status_code, order)
+        )
+    return order
+
+
+def consultar_pagamento(payment_id: str) -> Dict[str, Any]:
+    return _normalizar_order(consultar_order(payment_id))
+
+
+def consultar_pagamento_legado(
+    payment_id: str,
+    timeout: int = _WEBHOOK_REQUEST_TIMEOUT,
+) -> Dict[str, Any]:
+    access_token = _access_token()
+    try:
+        resposta = requests.get(
+            f"{_PAYMENTS_URL}/{payment_id}",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=timeout,
+        )
+    except requests.RequestException as erro:
+        raise MercadoPagoAPIError(
+            "Não foi possível consultar o pagamento no Mercado Pago."
+        ) from erro
+    try:
+        pagamento = resposta.json()
+    except ValueError:
+        pagamento = None
+    if resposta.status_code != 200 or not isinstance(pagamento, dict):
+        raise MercadoPagoAPIError(
+            _mensagem_erro_provedor(resposta.status_code, pagamento)
+        )
+    return pagamento
