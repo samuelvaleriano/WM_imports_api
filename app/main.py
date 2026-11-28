@@ -84,6 +84,19 @@ if "pedidos" in inspect(engine).get_table_names():
                     "mp_transaction_id VARCHAR(100)"
                 )
             )
+    if "endereco_entrega" not in colunas_pedido:
+        with engine.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS endereco_entrega TEXT")
+            )
+    if "notificacao_pagamento_enfileirada" not in colunas_pedido:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS "
+                    "notificacao_pagamento_enfileirada BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
     with engine.begin() as connection:
         connection.execute(
             text(

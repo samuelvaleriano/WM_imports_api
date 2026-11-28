@@ -4,6 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -21,6 +22,34 @@ from app.db.models import (
     VariacaoProduto,
 )
 from app.schemas.pagamento import PagamentoPixCreate
+
+
+class _ResendResponse:
+    status_code = 200
+    text = ""
+
+    def raise_for_status(self):
+        return None
+
+
+class _MockResendClient:
+    requests = []
+    fail = False
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        return False
+
+    async def post(self, url, headers, json):
+        self.requests.append({"url": url, "headers": headers, "json": json})
+        if self.fail:
+            raise httpx.TimeoutException("simulated Resend timeout")
+        return _ResendResponse()
 
 
 class MercadoPagoWebhookTests(unittest.TestCase):
@@ -47,6 +76,8 @@ class MercadoPagoWebhookTests(unittest.TestCase):
 
         self.app.dependency_overrides[get_db] = override_get_db
         self.client = TestClient(self.app)
+        _MockResendClient.requests = []
+        _MockResendClient.fail = False
 
         user = Usuario(
             nome="Ana Silva",
@@ -71,6 +102,7 @@ class MercadoPagoWebhookTests(unittest.TestCase):
         checkout = PagamentoPixCreate(
             itens=[{"variacao_id": variation.id, "quantidade": 2}],
             cpf="52998224725",
+            endereco_entrega="Rua das Flores, 123, Centro, São Paulo - SP, 01000-000",
         )
         self.pedido = _criar_pedido(checkout, "pix", user, self.session)
         self.variation_id = variation.id
@@ -132,27 +164,57 @@ class MercadoPagoWebhookTests(unittest.TestCase):
             "transactions": {"payments": [{"id": "PAY123"}]},
         }
 
-        with patch.dict("os.environ", {"MP_WEBHOOK_SECRET": self.secret}):
-            with patch(
-                "app.api.webhooks.consultar_order",
-                return_value=order_resource,
-            ) as get_order:
-                first_response = self.client.post(
-                    "/api/webhooks/mercadopago?type=orders",
-                    content=json.dumps(event),
-                    headers=self._signed_headers(order_id),
-                )
-                second_response = self.client.post(
-                    "/api/webhooks/mercadopago?type=orders&data.id=ORDABC123",
-                    content=json.dumps(event),
-                    headers=self._signed_headers(order_id, "request-test-456"),
-                )
+        with patch.dict(
+            "os.environ",
+            {
+                "MP_WEBHOOK_SECRET": self.secret,
+                "RESEND_API_KEY": "re_test_key",
+                "EMAIL_FROM": "WM Imports <test@example.com>",
+                "LOJISTA_EMAIL": "lojista@example.com",
+            },
+        ):
+            with patch("app.services.email_service.httpx.AsyncClient", _MockResendClient):
+                with patch(
+                    "app.api.webhooks.consultar_order",
+                    return_value=order_resource,
+                ) as get_order:
+                    first_response = self.client.post(
+                        "/api/webhooks/mercadopago?type=orders",
+                        content=json.dumps(event),
+                        headers=self._signed_headers(order_id),
+                    )
+                    second_response = self.client.post(
+                        "/api/webhooks/mercadopago?type=orders&data.id=ORDABC123",
+                        content=json.dumps(event),
+                        headers=self._signed_headers(order_id, "request-test-456"),
+                    )
 
         self.assertEqual(first_response.status_code, 200)
         self.assertEqual(first_response.json()["updated"], True)
         self.assertEqual(second_response.status_code, 200)
         self.assertEqual(second_response.json()["updated"], False)
         self.assertEqual(get_order.call_count, 2)
+        self.assertEqual(len(_MockResendClient.requests), 2)
+        emails_by_recipient = {
+            request["json"]["to"][0]: request["json"]
+            for request in _MockResendClient.requests
+        }
+        email_cliente = emails_by_recipient["ana@example.com"]
+        email_lojista = emails_by_recipient["lojista@example.com"]
+        for conteudo in (email_cliente["html"], email_lojista["html"]):
+            self.assertIn("Camisa", conteudo)
+            self.assertIn("M", conteudo)
+            self.assertIn("2", conteudo)
+            self.assertIn("Rua das Flores, 123", conteudo)
+            self.assertIn("R$ 20,00", conteudo)
+        self.assertIn("Ana Silva", email_lojista["html"])
+        self.assertIn("ana@example.com", email_lojista["html"])
+        self.assertIn("PAY123", email_lojista["html"])
+        self.assertEqual(
+            email_lojista["subject"],
+            "Nova Venda Realizada - Pedido #1 (R$ 20,00)",
+        )
+        self.assertEqual(email_cliente["from"], "WM Imports <test@example.com>")
 
         self.session.expire_all()
         pedido = self.session.query(Pedido).filter_by(id=self.pedido.id).one()
@@ -195,6 +257,91 @@ class MercadoPagoWebhookTests(unittest.TestCase):
             3,
         )
 
+    def test_approved_order_without_email_flag_is_notified_once_by_webhook(self):
+        order_id = "ORD-ALREADY-APPROVED"
+        self.pedido.mp_payment_id = order_id
+        self.pedido.status_pagamento = "approved"
+        self.pedido.estoque_baixado = True
+        self.pedido.notificacao_pagamento_enfileirada = False
+        self.session.commit()
+        order_resource = {
+            "id": order_id,
+            "external_reference": str(self.pedido.id),
+            "status": "processed",
+            "transactions": {"payments": [{"id": "PAY-ALREADY-APPROVED"}]},
+        }
+
+        with patch.dict(
+            "os.environ",
+            {
+                "MP_WEBHOOK_SECRET": self.secret,
+                "RESEND_API_KEY": "re_test_key",
+                "LOJISTA_EMAIL": "lojista@example.com",
+            },
+        ):
+            with patch("app.services.email_service.httpx.AsyncClient", _MockResendClient):
+                with patch(
+                    "app.api.webhooks.consultar_order",
+                    return_value=order_resource,
+                ):
+                    first_response = self.client.post(
+                        f"/api/webhooks/mercadopago?type=order&data.id={order_id}",
+                        json={"type": "order", "data": {"id": order_id}},
+                        headers=self._signed_headers(order_id),
+                    )
+                    second_response = self.client.post(
+                        f"/api/webhooks/mercadopago?type=order&data.id={order_id}",
+                        json={"type": "order", "data": {"id": order_id}},
+                        headers=self._signed_headers(order_id, "request-test-456"),
+                    )
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertTrue(first_response.json()["updated"])
+        self.assertEqual(second_response.status_code, 200)
+        self.assertFalse(second_response.json()["updated"])
+        self.assertEqual(len(_MockResendClient.requests), 2)
+        self.session.expire_all()
+        pedido = self.session.query(Pedido).filter_by(id=self.pedido.id).one()
+        self.assertTrue(pedido.notificacao_pagamento_enfileirada)
+
+    def test_email_failure_does_not_prevent_payment_approval(self):
+        order_id = "ORD-EMAIL-FAIL"
+        self.pedido.mp_payment_id = order_id
+        self.session.commit()
+        _MockResendClient.fail = True
+        order_resource = {
+            "id": order_id,
+            "external_reference": str(self.pedido.id),
+            "status": "processed",
+            "transactions": {"payments": [{"id": "PAY-EMAIL-FAIL"}]},
+        }
+
+        with patch.dict(
+            "os.environ",
+            {
+                "MP_WEBHOOK_SECRET": self.secret,
+                "RESEND_API_KEY": "re_test_key",
+                "EMAIL_FROM": "WM Imports <test@example.com>",
+                "LOJISTA_EMAIL": "lojista@example.com",
+            },
+        ):
+            with patch("app.services.email_service.httpx.AsyncClient", _MockResendClient):
+                with patch(
+                    "app.api.webhooks.consultar_order",
+                    return_value=order_resource,
+                ):
+                    response = self.client.post(
+                        f"/api/webhooks/mercadopago?type=order&data.id={order_id}",
+                        json={"type": "order", "data": {"id": order_id}},
+                        headers=self._signed_headers(order_id),
+                    )
+
+        self.assertEqual(response.status_code, 200)
+        self.session.expire_all()
+        pedido = self.session.query(Pedido).filter_by(id=self.pedido.id).one()
+        self.assertEqual(pedido.status_pagamento, "approved")
+        self.assertTrue(pedido.notificacao_pagamento_enfileirada)
+
     def test_payment_event_finds_order_by_external_reference(self):
         payment_id = "PAY123"
         resource = {
@@ -202,7 +349,10 @@ class MercadoPagoWebhookTests(unittest.TestCase):
             "external_reference": str(self.pedido.id),
             "status": "approved",
         }
-        with patch.dict("os.environ", {"MP_WEBHOOK_SECRET": self.secret}):
+        with patch.dict(
+            "os.environ",
+            {"MP_WEBHOOK_SECRET": self.secret, "RESEND_API_KEY": ""},
+        ):
             with patch(
                 "app.api.webhooks.consultar_pagamento_legado",
                 return_value=resource,

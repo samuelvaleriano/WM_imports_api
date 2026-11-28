@@ -1,7 +1,8 @@
 from collections import defaultdict
-from typing import Dict, Tuple
+import logging
+from typing import Dict, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_user
@@ -13,6 +14,11 @@ from app.schemas.pagamento import (
     PagamentoResponse,
     StatusPagamentoResponse,
 )
+from app.services.email_service import (
+    DadosPedidoEmail,
+    ItemEmail,
+    enviar_notificacoes_pedido,
+)
 from app.services.payment_service import (
     MercadoPagoAPIError,
     MercadoPagoConfigurationError,
@@ -22,6 +28,7 @@ from app.services.payment_service import (
     validar_configuracao_mp,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
 
 
@@ -123,6 +130,7 @@ def _criar_pedido(
         total=total,
         metodo_pagamento=metodo_pagamento,
         status_pagamento="pending",
+        endereco_entrega=dados_checkout.endereco_entrega,
     )
     db.add(pedido)
     db.flush()
@@ -164,6 +172,51 @@ def _baixar_estoque(pedido: Pedido, db: Session) -> None:
 
 def _nome_pagador(usuario: Usuario) -> str:
     return usuario.nome or "Cliente"
+
+
+def _preparar_notificacao_pedido(
+    pedido: Pedido,
+    db: Session,
+) -> Optional[DadosPedidoEmail]:
+    if (
+        pedido.status_pagamento != "approved"
+        or pedido.notificacao_pagamento_enfileirada
+    ):
+        return None
+
+    usuario = db.query(Usuario).filter(Usuario.id == pedido.usuario_id).first()
+    if usuario is None:
+        logger.error(
+            "Não foi possível preparar e-mail: usuário do pedido %s não encontrado.",
+            pedido.id,
+        )
+        return None
+
+    dados = DadosPedidoEmail(
+        pedido_id=int(pedido.id),
+        cliente_nome=str(usuario.nome or "Cliente"),
+        cliente_email=str(usuario.email),
+        itens=tuple(
+            ItemEmail(
+                nome=str(item.produto_nome),
+                tamanho=str(item.tamanho),
+                quantidade=int(item.quantidade),
+                preco_unitario=float(item.preco_unitario),
+            )
+            for item in pedido.itens
+        ),
+        endereco_entrega=(
+            str(pedido.endereco_entrega) if pedido.endereco_entrega else None
+        ),
+        total=float(pedido.total),
+        mp_transaction_id=(
+            str(pedido.mp_transaction_id or pedido.mp_payment_id)
+            if pedido.mp_transaction_id or pedido.mp_payment_id
+            else None
+        ),
+    )
+    pedido.notificacao_pagamento_enfileirada = True
+    return dados
 
 
 @router.post(
@@ -249,6 +302,7 @@ def pagar_com_pix(
 )
 def pagar_com_cartao(
     checkout: PagamentoCartaoCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     usuario: Usuario = Depends(get_current_user),
 ) -> PagamentoResponse:
@@ -293,6 +347,19 @@ def pagar_com_cartao(
             detail="O Mercado Pago não retornou o identificador do pagamento.",
         )
 
+    pedido = (
+        db.query(Pedido)
+        .filter(Pedido.id == pedido.id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if pedido is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pedido não encontrado após o processamento do pagamento.",
+        )
+
     pedido.mp_payment_id = str(payment_id)
     transacoes = pagamento.get("transactions") or {}
     pagamentos = transacoes.get("payments") if isinstance(transacoes, dict) else None
@@ -303,10 +370,15 @@ def pagar_com_cartao(
         and pagamentos[0].get("id")
     ):
         pedido.mp_transaction_id = str(pagamentos[0]["id"])
-    pedido.status_pagamento = str(pagamento.get("status", "pending"))
+    status_mp = str(pagamento.get("status", "pending"))
+    if pedido.status_pagamento != "approved" or status_mp == "approved":
+        pedido.status_pagamento = status_mp
     if pedido.status_pagamento == "approved":
         _baixar_estoque(pedido, db)
+    dados_email = _preparar_notificacao_pedido(pedido, db)
     db.commit()
+    if dados_email is not None:
+        background_tasks.add_task(enviar_notificacoes_pedido, dados_email)
     return PagamentoResponse(
         pedido_id=pedido.id,
         payment_id=pedido.mp_payment_id,
@@ -321,6 +393,7 @@ def pagar_com_cartao(
 )
 def obter_status_pagamento(
     payment_id: str,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     usuario: Usuario = Depends(get_current_user),
 ) -> StatusPagamentoResponse:
@@ -365,7 +438,10 @@ def obter_status_pagamento(
     pedido.status_pagamento = str(status_pagamento)
     if status_pagamento == "approved" and not pedido.estoque_baixado:
         _baixar_estoque(pedido, db)
+    dados_email = _preparar_notificacao_pedido(pedido, db)
     db.commit()
+    if dados_email is not None:
+        background_tasks.add_task(enviar_notificacoes_pedido, dados_email)
     return StatusPagamentoResponse(
         pedido_id=pedido.id,
         payment_id=payment_id,

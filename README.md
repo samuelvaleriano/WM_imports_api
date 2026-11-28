@@ -164,6 +164,18 @@ Para desenvolvimento local, exponha o servidor com um túnel HTTPS e cadastre a
 URL pública terminando em `/api/webhooks/mercadopago`. Não cadastre
 `127.0.0.1` ou `localhost` no painel: o Mercado Pago não consegue acessá-los.
 
+#### Notificações de venda por e-mail
+
+Configure `RESEND_API_KEY`, `EMAIL_FROM` e `LOJISTA_EMAIL` no ambiente do
+backend. Quando o pagamento for aprovado pela primeira vez, o webhook agenda
+uma confirmação para o cliente e um alerta operacional para o lojista. Sem
+`RESEND_API_KEY`, os e-mails são ignorados com aviso no log e o webhook continua
+respondendo normalmente.
+
+O checkout aceita `endereco_entrega` como texto opcional em PIX ou cartão; envie
+o endereço completo ou `Retirada`. Esse valor é guardado no pedido e exibido
+nas notificações.
+
 ### Login padrão do lojista (desenvolvimento)
 
 Na inicialização, o backend cria o administrador caso ele ainda não exista:
