@@ -5,12 +5,16 @@ import logging
 import os
 from typing import Any, Dict, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.v1.pagamentos import _baixar_estoque
+from app.api.v1.pagamentos import (
+    _baixar_estoque,
+    _preparar_notificacao_pedido,
+)
 from app.db.database import get_db
 from app.db.models import Pedido
+from app.services.email_service import DadosPedidoEmail, enviar_notificacoes_pedido
 from app.services.payment_service import (
     MercadoPagoAPIError,
     MercadoPagoConfigurationError,
@@ -153,7 +157,7 @@ def _processar_notificacao(
     tipo: str,
     data_id: str,
     db: Session,
-) -> Tuple[bool, bool]:
+) -> Tuple[bool, bool, Optional[DadosPedidoEmail]]:
     recurso = (
         consultar_order(data_id)
         if tipo == "order"
@@ -166,19 +170,12 @@ def _processar_notificacao(
             tipo,
             data_id,
         )
-        return False, False
+        return False, False, None
 
     novo_status = _status_local(tipo, recurso.get("status"))
     if novo_status is None:
-        return True, False
+        return True, False, None
 
-    if pedido.status_pagamento == "approved":
-        if novo_status != "cancelled":
-            return True, False
-    elif pedido.status_pagamento == novo_status:
-        return True, False
-
-    pedido.status_pagamento = novo_status
     if tipo == "payment":
         pedido.mp_transaction_id = str(recurso.get("id") or data_id)
     else:
@@ -186,8 +183,20 @@ def _processar_notificacao(
         if payments and isinstance(payments[0], dict) and payments[0].get("id"):
             pedido.mp_transaction_id = str(payments[0]["id"])
 
+    if pedido.status_pagamento == "approved":
+        if novo_status != "cancelled":
+            dados_email = _preparar_notificacao_pedido(pedido, db)
+            if dados_email is not None:
+                db.commit()
+            return True, dados_email is not None, dados_email
+    elif pedido.status_pagamento == novo_status:
+        return True, False, None
+
+    pedido.status_pagamento = novo_status
+
     if novo_status == "approved":
         _baixar_estoque(pedido, db)
+    dados_email = _preparar_notificacao_pedido(pedido, db)
     db.commit()
     logger.info(
         "Pedido atualizado por webhook Mercado Pago: pedido_id=%s tipo=%s status=%s",
@@ -195,12 +204,13 @@ def _processar_notificacao(
         tipo,
         novo_status,
     )
-    return True, True
+    return True, True, dados_email
 
 
 @router.post("/api/webhooks/mercadopago")
 async def receber_webhook_mercadopago(
     request: Request,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     try:
@@ -238,7 +248,9 @@ async def receber_webhook_mercadopago(
         return {"received": True, "ignored": True}
 
     try:
-        encontrado, atualizado = _processar_notificacao(tipo, data_id, db)
+        encontrado, atualizado, dados_email = _processar_notificacao(
+            tipo, data_id, db
+        )
     except MercadoPagoConfigurationError as erro:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -249,6 +261,9 @@ async def receber_webhook_mercadopago(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(erro),
         ) from erro
+
+    if dados_email is not None:
+        background_tasks.add_task(enviar_notificacoes_pedido, dados_email)
 
     return {
         "received": True,

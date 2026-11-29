@@ -28,6 +28,7 @@ class ItemPedidoCreate(BaseModel):
 class CheckoutBase(BaseModel):
     itens: List[ItemPedidoCreate] = Field(min_length=1)
     cpf: str
+    endereco_entrega: Optional[str] = Field(default=None, max_length=2000)
 
     @field_validator("cpf")
     @classmethod
@@ -48,6 +49,14 @@ class CheckoutBase(BaseModel):
                 raise ValueError("Informe um CPF válido.")
 
         return cpf
+
+    @field_validator("endereco_entrega")
+    @classmethod
+    def normalizar_endereco_entrega(cls, valor: Optional[str]) -> Optional[str]:
+        if valor is None:
+            return None
+        endereco = valor.strip()
+        return endereco or None
 
 
 class PagamentoPixCreate(CheckoutBase):

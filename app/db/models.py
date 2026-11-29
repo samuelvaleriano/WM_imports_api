@@ -122,7 +122,11 @@ class Pedido(Base):
     mp_transaction_id = Column(String(100), unique=True, nullable=True, index=True)
     pix_qr_code = Column(Text, nullable=True)
     pix_qr_code_base64 = Column(Text, nullable=True)
+    endereco_entrega = Column(Text, nullable=True)
     estoque_baixado = Column(Boolean, nullable=False, default=False)
+    notificacao_pagamento_enfileirada = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     criado_em = Column(DateTime(timezone=True), server_default=func.now())
 
     itens = relationship("ItemPedido", back_populates="pedido", cascade="all, delete-orphan")
