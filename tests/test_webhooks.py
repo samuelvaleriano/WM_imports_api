@@ -90,6 +90,7 @@ class MercadoPagoWebhookTests(unittest.TestCase):
             preco=10.0,
             desconto_percentual=0.0,
             imagem_capa="camisa.png",
+            imagem_url="https://cdn.example.com/camisa.png",
             ativo=True,
         )
         variation = VariacaoProduto(
@@ -201,6 +202,14 @@ class MercadoPagoWebhookTests(unittest.TestCase):
         }
         email_cliente = emails_by_recipient["ana@example.com"]
         email_lojista = emails_by_recipient["lojista@example.com"]
+        self.assertIn(
+            '<img src="https://cdn.example.com/camisa.png"',
+            email_cliente["html"],
+        )
+        self.assertIn("Forma de pagamento", email_cliente["html"])
+        self.assertIn("PIX", email_cliente["html"])
+        self.assertIn("Data/Hora", email_cliente["html"])
+        self.assertIn("Código da transação", email_cliente["html"])
         for conteudo in (email_cliente["html"], email_lojista["html"]):
             self.assertIn("Camisa", conteudo)
             self.assertIn("M", conteudo)

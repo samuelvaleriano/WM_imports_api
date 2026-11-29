@@ -1,4 +1,5 @@
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Dict, Optional, Tuple
 
@@ -174,6 +175,17 @@ def _nome_pagador(usuario: Usuario) -> str:
     return usuario.nome or "Cliente"
 
 
+def _formatar_data_hora_pedido(data_compra: Optional[datetime]) -> str:
+    if data_compra is None:
+        return "Data não informada"
+    fuso_brasilia = timezone(timedelta(hours=-3))
+    if data_compra.tzinfo is None:
+        data_compra = data_compra.replace(tzinfo=fuso_brasilia)
+    else:
+        data_compra = data_compra.astimezone(fuso_brasilia)
+    return data_compra.strftime("%d/%m/%Y às %H:%M")
+
+
 def _preparar_notificacao_pedido(
     pedido: Pedido,
     db: Session,
@@ -192,22 +204,47 @@ def _preparar_notificacao_pedido(
         )
         return None
 
+    itens_pedido = tuple(pedido.itens)
+    produto_ids = {item.produto_id for item in itens_pedido}
+    imagens_por_produto = {
+        produto_id: imagem_url or imagem_capa
+        for produto_id, imagem_url, imagem_capa in (
+            db.query(Produto.id, Produto.imagem_url, Produto.imagem_capa)
+            .filter(Produto.id.in_(produto_ids))
+            .all()
+        )
+    } if produto_ids else {}
+    metodo_pagamento = {
+        "pix": "PIX",
+        "credit_card": "Cartão de Crédito",
+    }.get(pedido.metodo_pagamento, str(pedido.metodo_pagamento))
+    endereco_entrega = (pedido.endereco_entrega or "").strip()
+
     dados = DadosPedidoEmail(
         pedido_id=int(pedido.id),
         cliente_nome=str(usuario.nome or "Cliente"),
         cliente_email=str(usuario.email),
+        data_hora_compra=_formatar_data_hora_pedido(pedido.criado_em),
+        metodo_pagamento=metodo_pagamento,
         itens=tuple(
             ItemEmail(
                 nome=str(item.produto_nome),
                 tamanho=str(item.tamanho),
                 quantidade=int(item.quantidade),
                 preco_unitario=float(item.preco_unitario),
+                subtotal=round(
+                    float(item.preco_unitario) * int(item.quantidade),
+                    2,
+                ),
+                imagem_url=(
+                    str(imagens_por_produto[item.produto_id])
+                    if imagens_por_produto.get(item.produto_id)
+                    else None
+                ),
             )
-            for item in pedido.itens
+            for item in itens_pedido
         ),
-        endereco_entrega=(
-            str(pedido.endereco_entrega) if pedido.endereco_entrega else None
-        ),
+        endereco_entrega=endereco_entrega or "Retirada na loja",
         total=float(pedido.total),
         mp_transaction_id=(
             str(pedido.mp_transaction_id or pedido.mp_payment_id)

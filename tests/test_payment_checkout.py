@@ -280,9 +280,16 @@ class PaymentCheckoutTests(unittest.TestCase):
         self.assertEqual(dados_email.pedido_id, resposta.pedido_id)
         self.assertEqual(dados_email.cliente_nome, "Ana Silva")
         self.assertEqual(dados_email.cliente_email, "ana@example.com")
+        self.assertRegex(
+            dados_email.data_hora_compra,
+            r"\d{2}/\d{2}/\d{4} às \d{2}:\d{2}",
+        )
+        self.assertEqual(dados_email.metodo_pagamento, "Cartão de Crédito")
         self.assertEqual(dados_email.itens[0].nome, "Camisa")
         self.assertEqual(dados_email.itens[0].tamanho, "M")
         self.assertEqual(dados_email.itens[0].quantidade, 2)
+        self.assertEqual(dados_email.itens[0].preco_unitario, 10.0)
+        self.assertEqual(dados_email.itens[0].subtotal, 20.0)
         self.assertEqual(
             dados_email.endereco_entrega,
             "Rua das Flores, 123, Centro, São Paulo - SP",
