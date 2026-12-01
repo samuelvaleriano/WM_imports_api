@@ -129,23 +129,51 @@ O backend integra com a Orders API (`POST /v1/orders`) e consulta o status
 pela order criada (`GET /v1/orders/{id}`).
 
 ```text
+POST /api/v1/frete/calcular
+GET  /api/v1/frete?cep=01001-000&subtotal=100
 POST /api/v1/pagamentos/pix
 POST /api/v1/pagamentos/cartao
 GET  /api/v1/pagamentos/{payment_id}/status
 ```
+
+O `POST /api/v1/frete/calcular` aceita `cep`, `subtotal` e
+`quantidade_itens` (opcional, padrão `1`), normaliza o CEP e responde com
+`{"cep": "...", "opcoes": [...]}`. As opções `pac` (Econômico (PAC)) e
+`sedex` (Expresso (SEDEX)) incluem prazo e valor estimados por faixa postal.
+Não há credenciais ou integração de transportadora configuradas neste backend;
+por isso a rota usa a tabela de fallback. Configure opcionalmente
+`FRETE_GRATIS_MINIMO` para habilitar frete grátis a partir de um subtotal.
 
 Exemplo de criação de PIX:
 
 ```json
 {
   "itens": [{"variacao_id": 1, "quantidade": 1}],
-  "cpf": "529.982.247-25"
+  "nome": "Ana da Silva",
+  "cpf": "529.982.247-25",
+  "cep": "01001-000",
+  "frete_opcao": "pac",
+  "subtotal": 20.00,
+  "valor_frete": 18.90,
+  "valor_total": 38.90
 }
 ```
 
 Para cartão, envie os mesmos campos e também `token`, `installments` e
-`payment_method_id`. A API calcula o valor com
-os preços e descontos atuais do banco; não aceite valores enviados pelo cliente.
+`payment_method_id`. O total declarado pode ser enviado em `valor_total` ou,
+para compatibilidade, em `total` ou `amount`. A API sempre calcula subtotal e
+total usando os preços e descontos atuais do banco; valores enviados são
+checados e divergências exigem atualizar o carrinho.
+O backend recalcula o frete para a opção selecionada e soma o valor ao subtotal
+antes de enviar a cobrança. `frete_opcao` é compatível com o campo legado
+`frete_id`; se enviar `valor_frete`, ele é conferido contra o valor recalculado.
+O campo `nome` do checkout é normalizado e usado como nome do pagador quando
+enviado; se omitido, a API usa o nome cadastrado no perfil, que deve conter
+nome e sobrenome.
+O PIX retorna `pedido_id`, `qr_code`, `pix_copia_cola` e `qr_code_base64`, além
+dos campos `pix_qr_code` e `pix_qr_code_base64` mantidos para compatibilidade.
+O cartão retorna `pedido_id`, `status` e `mensagem`; recusas e erros de validação
+retornam HTTP 400/422 com o detalhe do motivo.
 O `payment_id` retornado pode ser consultado na rota de status, que só permite
 acesso ao pedido do usuário autenticado. O estoque é decrementado uma única vez
 quando a consulta confirma aprovação. O checkout mantém consulta ativa como
@@ -201,22 +229,41 @@ SUPABASE_STORAGE_BUCKET=product-images
 ```
 
 Crie no Supabase um bucket público chamado `product-images` (ou use o nome
-definido em `SUPABASE_STORAGE_BUCKET`). O endpoint protegido para upload aceita
-somente PNG/WEBP com até 5 MB:
+definido em `SUPABASE_STORAGE_BUCKET`). O upload administrativo legado continua
+aceitando um arquivo PNG/WEBP de até 5 MB:
 
 ```text
 POST /api/v1/admin/upload
 POST /api/admin/upload
 ```
 
-Envie `multipart/form-data` com o campo `arquivo`. A resposta contém `url` e
-`imagem_url`. Use esse valor no cadastro do produto:
+Para cadastrar produto com vários arquivos, envie `multipart/form-data` para
+`POST /api/v1/produtos/` com `dados` como JSON e repita o campo `imagens` para
+cada arquivo (PNG, WEBP ou JPEG; até 8 imagens, 5 MB cada). A edição continua
+aceitando JSON e pode atualizar a lista pelo campo `imagens`:
+
+```text
+POST  /api/v1/produtos/
+PATCH /api/v1/produtos/{produto_id}
+```
+
+O cadastro também aceita o formato JSON legado. Os nomes de categoria
+`Masculino`, `Feminino`, `Retrô`, `Infantil`, `Seleções` e `Lançamentos` são
+mantidos como strings e seus slugs são normalizados sem acentos. Produtos
+continuam associados à categoria por meio da hierarquia de time existente.
+
+Exemplo de JSON no campo `dados` (ou como corpo JSON legado):
 
 ```json
 {
   "nome": "Camisa Flamengo",
   "preco": 349.9,
   "imagem_url": "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/arquivo.webp",
+  "imagens": [
+    "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/arquivo.webp",
+    "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/costas.webp",
+    "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/detalhe.webp"
+  ],
   "imagens_galeria": [
     "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/costas.webp",
     "https://seu-projeto.supabase.co/storage/v1/object/public/product-images/products/detalhe.webp"
@@ -232,11 +279,12 @@ Envie `multipart/form-data` com o campo `arquivo`. A resposta contém `url` e
 }
 ```
 
-O backend salva a URL em `produtos.imagem_url` e também em
-`produtos.imagem_capa` para manter o catálogo atual compatível. A galeria é
-persistida como JSON; `modelo_3d_url` é opcional para integração futura.
-O endpoint público `GET /api/v1/produtos/{produto_id}` retorna a galeria, o link
-3D e todas as variações cadastradas, inclusive tamanhos com `estoque: 0`.
+URLs de upload são guardadas na ordem enviada; a primeira é sincronizada com
+`imagem_url` e `imagem_capa`. A API aceita `imagens` e `imagens_galeria` como
+nomes compatíveis para a lista completa e os expõe sincronizados na resposta.
+Produtos com itens em pedidos são desativados ao excluir para preservar o histórico. O
+endpoint público `GET /api/v1/produtos/{produto_id}` retorna a galeria e todas
+as variações cadastradas, inclusive tamanhos com `estoque: 0`.
 Atualmente a grade suportada pelo backend é P, M, G e GG.
 
 O cadastro também aceita `desconto_percentual`, com valor entre `0` e `100`.

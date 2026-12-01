@@ -64,6 +64,10 @@ CATALOGO_PADRAO = {
         "Europa": [],
     },
     "Retrô": {},
+    "Masculino": {},
+    "Feminino": {},
+    "Infantil": {},
+    "Lançamentos": {},
     "Femininas": {},
 }
 

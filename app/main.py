@@ -2,12 +2,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect, text
 
-from app.db.database import engine, Base
+from app.db.database import engine, Base, SessionLocal
 import app.db.models as models
 
 from app.api.v1.auth import router as auth_router
 from app.api.v1.admin import router as admin_router
 from app.api.v1.cep import router as cep_router
+from app.api.v1.frete import router as frete_router
 from app.api.v1.produtos import router as produtos_router
 from app.api.v1.pagamentos import router as pagamentos_router
 from app.api.webhooks import router as webhooks_router
@@ -36,6 +37,29 @@ if "produtos" in inspect(engine).get_table_names():
                     "desconto_percentual DOUBLE PRECISION NOT NULL DEFAULT 0"
                 )
             )
+    if "imagens" not in colunas_produto:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE produtos ADD COLUMN IF NOT EXISTS "
+                    "imagens JSON NOT NULL DEFAULT '[]'"
+                )
+            )
+        with SessionLocal() as db:
+            for produto in db.query(models.Produto).yield_per(250):
+                galeria = list(produto.imagens_galeria or [])
+                capa = produto.imagem_url or produto.imagem_capa
+                imagens = (
+                    galeria
+                    if capa and galeria and galeria[0] == capa
+                    else ([capa] if capa else []) + galeria
+                )
+                produto.imagens = imagens
+                if imagens:
+                    produto.imagem_url = imagens[0]
+                    produto.imagem_capa = imagens[0]
+                    produto.imagens_galeria = imagens[1:]
+            db.commit()
     if "imagens_galeria" not in colunas_produto:
         with engine.begin() as connection:
             connection.execute(
@@ -89,6 +113,14 @@ if "pedidos" in inspect(engine).get_table_names():
             connection.execute(
                 text("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS endereco_entrega TEXT")
             )
+    if "valor_frete" not in colunas_pedido:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS "
+                    "valor_frete DOUBLE PRECISION NOT NULL DEFAULT 0"
+                )
+            )
     if "notificacao_pagamento_enfileirada" not in colunas_pedido:
         with engine.begin() as connection:
             connection.execute(
@@ -128,6 +160,7 @@ app.include_router(auth_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api")
 app.include_router(cep_router, prefix="/api/v1")
+app.include_router(frete_router, prefix="/api/v1")
 app.include_router(produtos_router, prefix="/api/v1")
 app.include_router(pagamentos_router, prefix="/api/v1")
 app.include_router(webhooks_router)
