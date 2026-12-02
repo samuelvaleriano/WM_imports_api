@@ -54,6 +54,7 @@ class ProdutoUpdate(BaseModel):
 class ProdutoResponse(ProdutoBase):
     id: int
     time_id: int
+    estoque: int = 0
     variacoes: List[VariacaoResponse] = Field(default_factory=list)
 
     @model_validator(mode="after")

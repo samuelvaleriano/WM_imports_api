@@ -39,6 +39,8 @@ class CheckoutBase(BaseModel):
     frete_id: Optional[str] = Field(default=None, min_length=1)
     frete_opcao: Optional[str] = Field(default=None, min_length=1)
     valor_frete: float = Field(default=0, ge=0)
+    modalidade_frete: Optional[str] = Field(default=None, max_length=100)
+    prazo_entrega_dias: Optional[int] = Field(default=None, ge=0)
 
     @field_validator("cep")
     @classmethod
@@ -82,6 +84,14 @@ class CheckoutBase(BaseModel):
             return None
         endereco = valor.strip()
         return endereco or None
+
+    @field_validator("modalidade_frete")
+    @classmethod
+    def normalizar_modalidade_frete(cls, valor: Optional[str]) -> Optional[str]:
+        if valor is None:
+            return None
+        modalidade = valor.strip()
+        return modalidade or None
 
     @model_validator(mode="after")
     def validar_opcao_frete(self):

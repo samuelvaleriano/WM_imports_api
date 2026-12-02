@@ -153,6 +153,8 @@ Exemplo de criação de PIX:
   "cpf": "529.982.247-25",
   "cep": "01001-000",
   "frete_opcao": "pac",
+  "modalidade_frete": "PAC",
+  "prazo_entrega_dias": 7,
   "subtotal": 20.00,
   "valor_frete": 18.90,
   "valor_total": 38.90
@@ -167,6 +169,9 @@ checados e divergências exigem atualizar o carrinho.
 O backend recalcula o frete para a opção selecionada e soma o valor ao subtotal
 antes de enviar a cobrança. `frete_opcao` é compatível com o campo legado
 `frete_id`; se enviar `valor_frete`, ele é conferido contra o valor recalculado.
+`modalidade_frete` e `prazo_entrega_dias` são opcionais e ficam registrados no
+pedido. Quando o pagamento é aprovado, o backend grava a data UTC e calcula a
+data limite de entrega para prazos maiores que zero.
 O campo `nome` do checkout é normalizado e usado como nome do pagador quando
 enviado; se omitido, a API usa o nome cadastrado no perfil, que deve conter
 nome e sobrenome.
@@ -285,6 +290,10 @@ nomes compatíveis para a lista completa e os expõe sincronizados na resposta.
 Produtos com itens em pedidos são desativados ao excluir para preservar o histórico. O
 endpoint público `GET /api/v1/produtos/{produto_id}` retorna a galeria e todas
 as variações cadastradas, inclusive tamanhos com `estoque: 0`.
+O campo `estoque` do produto representa o total das variações e é sincronizado
+no cadastro, edição e confirmação da venda. Quando uma venda zera o total, o
+produto fica inativo por estoque e volta a ficar ativo após o estorno de uma
+venda cancelada; produtos arquivados manualmente permanecem inativos.
 Atualmente a grade suportada pelo backend é P, M, G e GG.
 
 O cadastro também aceita `desconto_percentual`, com valor entre `0` e `100`.
@@ -303,7 +312,34 @@ GET /api/v1/admin/catalog/subcategories?categoria_id=1
 GET /api/v1/admin/catalog/teams?subcategoria_id=1
 ```
 
-Todos exigem `Authorization: Bearer <access_token>` de um usuário `admin`.
+Todos exigem `Authorization: Bearer <access_token>` de um usuário `admin` ou
+`lojista`.
+
+### Dashboard e gestão logística de pedidos
+
+Os endpoints abaixo aceitam usuários `admin` e `lojista` autenticados:
+
+```text
+GET   /api/v1/admin/dashboard/resumo
+GET   /api/v1/admin/dashboard/faturamento-mensal?ano=2026&mes=12
+GET   /api/v1/admin/pedidos?status=pago&status_entrega=aguardando_envio&busca=Ana
+PATCH /api/v1/admin/pedidos/{pedido_id}/status-entrega
+POST  /api/v1/admin/pedidos/{pedido_id}/cancelar
+```
+
+O faturamento mensal usa o ano corrente quando `ano` não é informado; `mes` é
+opcional e limita a resposta a um mês. A listagem aceita `status` (`pago`,
+`pendente` ou `cancelado`), `status_entrega` (`aguardando_envio`, `enviado` ou
+`entregue`) e busca por nome do cliente ou ID do pedido. Para atualizar a
+entrega, envie `{"status_entrega":"enviado"}` e depois
+`{"status_entrega":"entregue"}`. Apenas pedidos pagos podem avançar, e cada
+transição registra sua data. O startup adiciona os novos campos à tabela
+`pedidos` existente sem exigir uma migração manual.
+O cancelamento não é permitido para pedidos já cancelados ou entregues. Em
+pedidos pagos, as quantidades são devolvidas ao estoque e os avisos de
+cancelamento são enviados ao cliente e ao lojista. O estorno financeiro no
+provedor de pagamento não é iniciado por esta rota; o e-mail ao cliente informa
+que esse estorno deve ser processado pelo meio de pagamento.
 
 ### Banner principal
 

@@ -22,6 +22,7 @@ from app.db.models import (
 from app.schemas.catalog import ProdutoResponse, ProdutoCreate, ProdutoUpdate
 from app.core.security import require_admin
 from app.services.product_media import upload_product_image
+from app.services.inventory_service import sincronizar_estoque_produto
 
 router = APIRouter(
     prefix="/produtos",
@@ -264,6 +265,8 @@ def criar_produto(
         VariacaoProduto(**variacao) for variacao in variacoes
     ]
     db.add(novo_produto)
+    db.flush()
+    sincronizar_estoque_produto(db, novo_produto.id)
     db.commit()
     db.refresh(novo_produto)
     return novo_produto
@@ -321,6 +324,8 @@ def atualizar_produto(
 
     for campo, valor in dados.items():
         setattr(produto, campo, valor)
+    if "ativo" in dados:
+        produto.inativo_por_estoque = False
 
     if images_to_save is not None:
         _set_product_images(produto, images_to_save)
@@ -330,6 +335,9 @@ def atualizar_produto(
         produto.variacoes.extend(
             VariacaoProduto(**variacao) for variacao in variacoes
         )
+    if variacoes is not None or "ativo" in dados:
+        db.flush()
+        sincronizar_estoque_produto(db, produto.id)
 
     db.commit()
     db.refresh(produto)
@@ -356,6 +364,7 @@ def excluir_produto(
     )
     if pedido_vinculado:
         produto.ativo = False
+        produto.inativo_por_estoque = False
         db.commit()
         return
 
@@ -368,4 +377,5 @@ def excluir_produto(
         if produto is None:
             return
         produto.ativo = False
+        produto.inativo_por_estoque = False
         db.commit()

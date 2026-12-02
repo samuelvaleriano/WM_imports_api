@@ -21,7 +21,9 @@ from app.services.email_service import (
     DadosPedidoEmail,
     ItemEmail,
     enviar_notificacoes_pedido,
+    normalizar_imagem_url,
 )
+from app.services.inventory_service import sincronizar_estoque_produto
 from app.services.payment_service import (
     MercadoPagoAPIError,
     MercadoPagoConfigurationError,
@@ -164,6 +166,8 @@ def _criar_pedido(
 
     subtotal = round(total, 2)
     valor_frete = 0.0
+    modalidade_frete = dados_checkout.modalidade_frete
+    prazo_entrega_dias = dados_checkout.prazo_entrega_dias
     if dados_checkout.cep and dados_checkout.frete_id:
         try:
             opcoes_frete = calcular_opcoes_frete(dados_checkout.cep, subtotal)
@@ -186,6 +190,10 @@ def _criar_pedido(
                 detail="A opção de frete informada não é válida.",
             )
         valor_frete = opcao_frete.valor
+        if modalidade_frete is None:
+            modalidade_frete = opcao_frete.nome
+        if prazo_entrega_dias is None:
+            prazo_entrega_dias = opcao_frete.prazo_dias
         if (
             "valor_frete" in dados_checkout.model_fields_set
             and round(dados_checkout.valor_frete, 2) != valor_frete
@@ -230,6 +238,8 @@ def _criar_pedido(
         metodo_pagamento=metodo_pagamento,
         status_pagamento="pending",
         endereco_entrega=dados_checkout.endereco_entrega,
+        modalidade_frete=modalidade_frete,
+        prazo_entrega_dias=prazo_entrega_dias,
     )
     db.add(pedido)
     db.flush()
@@ -254,9 +264,32 @@ def _registrar_falha_pagamento(pedido: Pedido, db: Session) -> None:
     db.commit()
 
 
+def _marcar_pedido_pago(pedido: Pedido) -> bool:
+    atualizado = False
+    if pedido.data_pagamento is None:
+        pedido.data_pagamento = datetime.now(timezone.utc)
+        pedido.status_entrega = "aguardando_envio"
+        atualizado = True
+    if (
+        pedido.data_limite_entrega is None
+        and pedido.data_pagamento is not None
+        and pedido.prazo_entrega_dias is not None
+        and pedido.prazo_entrega_dias > 0
+    ):
+        pedido.data_limite_entrega = pedido.data_pagamento + timedelta(
+            days=pedido.prazo_entrega_dias
+        )
+        atualizado = True
+    if pedido.status_entrega is None:
+        pedido.status_entrega = "aguardando_envio"
+        atualizado = True
+    return atualizado
+
+
 def _baixar_estoque(pedido: Pedido, db: Session) -> None:
     if pedido.estoque_baixado:
         return
+    produto_ids = {item.produto_id for item in pedido.itens}
     for item in pedido.itens:
         variacao = (
             db.query(VariacaoProduto)
@@ -266,6 +299,11 @@ def _baixar_estoque(pedido: Pedido, db: Session) -> None:
         )
         if variacao is not None:
             variacao.estoque = (variacao.estoque or 0) - item.quantidade
+    for produto_id in produto_ids:
+        if sincronizar_estoque_produto(db, produto_id) is None:
+            raise RuntimeError(
+                f"Produto {produto_id} não encontrado ao sincronizar estoque."
+            )
     pedido.estoque_baixado = True
 
 
@@ -278,6 +316,22 @@ def _formatar_data_hora_pedido(data_compra: Optional[datetime]) -> str:
     else:
         data_compra = data_compra.astimezone(fuso_brasilia)
     return data_compra.strftime("%d/%m/%Y às %H:%M")
+
+
+def _formatar_data_pagamento(data: Optional[datetime]) -> Optional[str]:
+    if data is None:
+        return None
+    data_utc = (
+        data.replace(tzinfo=timezone.utc)
+        if data.tzinfo is None
+        else data.astimezone(timezone.utc)
+    )
+    return _formatar_data_hora_pedido(data_utc)
+
+
+def _formatar_data_limite_entrega(data: Optional[datetime]) -> Optional[str]:
+    data_hora = _formatar_data_pagamento(data)
+    return data_hora.split(" às ", 1)[0] if data_hora else None
 
 
 def _preparar_notificacao_pedido(
@@ -330,7 +384,7 @@ def _preparar_notificacao_pedido(
                     float(item.preco_unitario) * int(item.quantidade),
                     2,
                 ),
-                imagem_url=(
+                imagem_url=normalizar_imagem_url(
                     str(imagens_por_produto[item.produto_id])
                     if imagens_por_produto.get(item.produto_id)
                     else None
@@ -344,6 +398,17 @@ def _preparar_notificacao_pedido(
             str(pedido.mp_transaction_id or pedido.mp_payment_id)
             if pedido.mp_transaction_id or pedido.mp_payment_id
             else None
+        ),
+        modalidade_frete=(pedido.modalidade_frete or "").strip() or None,
+        prazo_entrega_dias=(
+            int(pedido.prazo_entrega_dias)
+            if pedido.prazo_entrega_dias is not None
+            else None
+        ),
+        valor_frete=float(pedido.valor_frete or 0),
+        data_pagamento=_formatar_data_pagamento(pedido.data_pagamento),
+        data_limite_entrega=_formatar_data_limite_entrega(
+            pedido.data_limite_entrega
         ),
     )
     pedido.notificacao_pagamento_enfileirada = True
@@ -432,6 +497,7 @@ def pagar_com_pix(
             detail="O Mercado Pago não retornou o código e a imagem do QR Code PIX.",
         )
     if pedido.status_pagamento == "approved":
+        _marcar_pedido_pago(pedido)
         _baixar_estoque(pedido, db)
     db.commit()
     return PagamentoPixResponse(
@@ -541,6 +607,7 @@ def pagar_com_cartao(
     if pedido.status_pagamento != "approved" or status_mp == "approved":
         pedido.status_pagamento = status_mp
     if pedido.status_pagamento == "approved":
+        _marcar_pedido_pago(pedido)
         _baixar_estoque(pedido, db)
     dados_email = _preparar_notificacao_pedido(pedido, db)
     db.commit()
@@ -606,8 +673,10 @@ def obter_status_pagamento(
         )
 
     pedido.status_pagamento = str(status_pagamento)
-    if status_pagamento == "approved" and not pedido.estoque_baixado:
-        _baixar_estoque(pedido, db)
+    if pedido.status_pagamento == "approved":
+        _marcar_pedido_pago(pedido)
+        if not pedido.estoque_baixado:
+            _baixar_estoque(pedido, db)
     dados_email = _preparar_notificacao_pedido(pedido, db)
     db.commit()
     if dados_email is not None:

@@ -24,6 +24,30 @@ if "usuarios" in inspect(engine).get_table_names():
             )
 if "produtos" in inspect(engine).get_table_names():
     colunas_produto = {coluna["name"] for coluna in inspect(engine).get_columns("produtos")}
+    if "estoque" not in colunas_produto:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE produtos ADD COLUMN IF NOT EXISTS "
+                    "estoque INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+            connection.execute(
+                text(
+                    "UPDATE produtos SET estoque = COALESCE("
+                    "(SELECT SUM(variacoes_produto.estoque) "
+                    "FROM variacoes_produto "
+                    "WHERE variacoes_produto.produto_id = produtos.id), 0)"
+                )
+            )
+    if "inativo_por_estoque" not in colunas_produto:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE produtos ADD COLUMN IF NOT EXISTS "
+                    "inativo_por_estoque BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
     if "imagem_url" not in colunas_produto:
         with engine.begin() as connection:
             connection.execute(
@@ -100,35 +124,33 @@ if "pedidos" in inspect(engine).get_table_names():
     colunas_pedido = {
         coluna["name"] for coluna in inspect(engine).get_columns("pedidos")
     }
-    if "mp_transaction_id" not in colunas_pedido:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS "
-                    "mp_transaction_id VARCHAR(100)"
+    novas_colunas_pedido = {
+        "mp_transaction_id": "VARCHAR(100)",
+        "endereco_entrega": "TEXT",
+        "valor_frete": "DOUBLE PRECISION NOT NULL DEFAULT 0",
+        "notificacao_pagamento_enfileirada": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "status_entrega": (
+            "VARCHAR(30) NOT NULL DEFAULT 'aguardando_envio'"
+        ),
+        "modalidade_frete": "VARCHAR(100)",
+        "prazo_entrega_dias": "INTEGER",
+        "data_pagamento": "TIMESTAMP WITH TIME ZONE",
+        "data_limite_entrega": "TIMESTAMP WITH TIME ZONE",
+        "data_envio": "TIMESTAMP WITH TIME ZONE",
+        "data_entrega": "TIMESTAMP WITH TIME ZONE",
+        "motivo_cancelamento": "TEXT",
+        "data_cancelamento": "TIMESTAMP WITH TIME ZONE",
+        "email_cancelamento_enviado": "BOOLEAN NOT NULL DEFAULT FALSE",
+    }
+    for nome_coluna, tipo_coluna in novas_colunas_pedido.items():
+        if nome_coluna not in colunas_pedido:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE pedidos ADD COLUMN "
+                        f"{nome_coluna} {tipo_coluna}"
+                    )
                 )
-            )
-    if "endereco_entrega" not in colunas_pedido:
-        with engine.begin() as connection:
-            connection.execute(
-                text("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS endereco_entrega TEXT")
-            )
-    if "valor_frete" not in colunas_pedido:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS "
-                    "valor_frete DOUBLE PRECISION NOT NULL DEFAULT 0"
-                )
-            )
-    if "notificacao_pagamento_enfileirada" not in colunas_pedido:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS "
-                    "notificacao_pagamento_enfileirada BOOLEAN NOT NULL DEFAULT FALSE"
-                )
-            )
     with engine.begin() as connection:
         connection.execute(
             text(

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import unittest
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 from fastapi import BackgroundTasks, HTTPException
@@ -485,6 +486,8 @@ class PaymentCheckoutTests(unittest.TestCase):
             cpf="52998224725",
         )
         pedido = _criar_pedido(checkout, "pix", usuario, self.session)
+        pedido.modalidade_frete = "PAC"
+        pedido.prazo_entrega_dias = 1
         order_id = "ORDTST01M8AQV89XC3XMBZRN8QB33VHN"
         pedido.mp_payment_id = order_id
         pedido.status_pagamento = "approved"
@@ -509,6 +512,11 @@ class PaymentCheckoutTests(unittest.TestCase):
             self.assertEqual(variacao.estoque, 3)
             self.assertEqual(len(tarefas_email.tasks), 1)
             self.assertTrue(pedido.notificacao_pagamento_enfileirada)
+            dados_email = tarefas_email.tasks[0].args[0]
+            self.assertEqual(dados_email.modalidade_frete, "PAC")
+            self.assertEqual(dados_email.prazo_entrega_dias, 1)
+            self.assertIsNotNone(dados_email.data_pagamento)
+            self.assertIsNotNone(dados_email.data_limite_entrega)
 
             consulta.assert_called_once_with(order_id)
             tarefas_duplicadas = BackgroundTasks()
@@ -530,6 +538,7 @@ class PaymentCheckoutTests(unittest.TestCase):
             preco=10.0,
             desconto_percentual=0.0,
             imagem_capa="camisa.png",
+            imagem_url="https://cdn.example.com/camisa.png",
             ativo=True,
         )
         variacao = VariacaoProduto(
@@ -547,6 +556,8 @@ class PaymentCheckoutTests(unittest.TestCase):
             installments=1,
             payment_method_id="visa",
             endereco_entrega="Rua das Flores, 123, Centro, São Paulo - SP",
+            modalidade_frete="SEDEX",
+            prazo_entrega_dias=2,
         )
         tarefas = BackgroundTasks()
         resposta_mp = {
@@ -587,11 +598,35 @@ class PaymentCheckoutTests(unittest.TestCase):
         self.assertEqual(dados_email.itens[0].preco_unitario, 10.0)
         self.assertEqual(dados_email.itens[0].subtotal, 20.0)
         self.assertEqual(
+            dados_email.itens[0].imagem_url,
+            "https://cdn.example.com/camisa.png",
+        )
+        self.assertEqual(
             dados_email.endereco_entrega,
             "Rua das Flores, 123, Centro, São Paulo - SP",
         )
         self.assertEqual(dados_email.total, 20.0)
         self.assertEqual(dados_email.mp_transaction_id, "PAY-CARD")
+        self.assertEqual(dados_email.transaction_id, "PAY-CARD")
+        self.assertEqual(dados_email.modalidade_frete, "SEDEX")
+        self.assertEqual(dados_email.prazo_entrega_dias, 2)
+        self.assertEqual(dados_email.valor_frete, 0.0)
+        self.assertRegex(
+            dados_email.data_pagamento,
+            r"\d{2}/\d{2}/\d{4} às \d{2}:\d{2}",
+        )
+        self.assertRegex(dados_email.data_limite_entrega, r"\d{2}/\d{2}/\d{4}")
+        pedido_pago = self.session.query(Pedido).filter_by(
+            mp_payment_id="ORDER-CARD"
+        ).one()
+        self.assertEqual(pedido_pago.modalidade_frete, "SEDEX")
+        self.assertEqual(pedido_pago.prazo_entrega_dias, 2)
+        self.assertEqual(pedido_pago.status_entrega, "aguardando_envio")
+        self.assertIsNotNone(pedido_pago.data_pagamento)
+        self.assertEqual(
+            pedido_pago.data_limite_entrega - pedido_pago.data_pagamento,
+            timedelta(days=2),
+        )
 
 
 if __name__ == "__main__":

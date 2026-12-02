@@ -337,6 +337,39 @@ class ProductDetailsTests(unittest.TestCase):
         product = self.session.query(Produto).filter_by(id=data["id"]).one()
         self.assertEqual(product.imagens, expected)
 
+    def test_product_total_stock_tracks_created_and_updated_variations(self):
+        created = self.client.post(
+            "/api/v1/produtos/",
+            json={
+                "nome": "Camisa estoque total",
+                "preco": 99.9,
+                "time_id": 1,
+                "imagem_url": "https://cdn.example.com/cover.jpg",
+                "variacoes": [
+                    {"tamanho": "P", "estoque": 2},
+                    {"tamanho": "M", "estoque": 3},
+                ],
+            },
+        )
+
+        self.assertEqual(created.status_code, 201, created.text)
+        product_id = created.json()["id"]
+        self.assertEqual(created.json()["estoque"], 5)
+
+        updated = self.client.patch(
+            f"/api/v1/produtos/{product_id}",
+            json={
+                "variacoes": [
+                    {"tamanho": "G", "estoque": 4},
+                ],
+            },
+        )
+
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["estoque"], 4)
+        product = self.session.get(Produto, product_id)
+        self.assertEqual(product.estoque, 4)
+
     def test_delete_product_without_order_history_hard_deletes(self):
         produto = Produto(
             time_id=1,
