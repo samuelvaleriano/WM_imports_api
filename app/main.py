@@ -127,6 +127,7 @@ if "pedidos" in inspect(engine).get_table_names():
     novas_colunas_pedido = {
         "mp_transaction_id": "VARCHAR(100)",
         "endereco_entrega": "TEXT",
+        "pix_ticket_url": "TEXT",
         "valor_frete": "DOUBLE PRECISION NOT NULL DEFAULT 0",
         "notificacao_pagamento_enfileirada": "BOOLEAN NOT NULL DEFAULT FALSE",
         "status_entrega": (

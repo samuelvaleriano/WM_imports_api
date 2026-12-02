@@ -107,7 +107,7 @@ class PaymentCheckoutTests(unittest.TestCase):
         self.assertEqual(pedido.valor_frete, 18.9)
         self.assertEqual(pedido.total, 38.9)
 
-    def test_pix_response_includes_legacy_and_frontend_qr_fields(self):
+    def test_pix_response_recovers_and_includes_orders_qr_fields(self):
         usuario = Usuario(
             nome="Ana",
             email="ana@example.com",
@@ -138,13 +138,37 @@ class PaymentCheckoutTests(unittest.TestCase):
         )
         pagamento_mock = {
             "id": "ORDER-PIX",
-            "status": "pending",
-            "status_detail": "pending_waiting_transfer",
-            "point_of_interaction": {
-                "transaction_data": {
-                    "qr_code": "pix-copy-paste",
-                    "qr_code_base64": "encoded-qr",
-                }
+            "status": "action_required",
+            "status_detail": "waiting_transfer",
+            "transactions": {
+                "payments": [
+                    {
+                        "id": "PAY-PIX",
+                        "payment_method": {
+                            "id": "pix",
+                            "type": "bank_transfer",
+                        },
+                    }
+                ]
+            },
+        }
+        pagamento_consultado = {
+            "id": "ORDER-PIX",
+            "status": "action_required",
+            "status_detail": "waiting_transfer",
+            "transactions": {
+                "payments": [
+                    {
+                        "id": "PAY-PIX",
+                        "payment_method": {
+                            "id": "pix",
+                            "type": "bank_transfer",
+                            "qr_code": "pix-copy-paste",
+                            "qr_code_base64": "encoded-qr",
+                            "external_resource_url": "https://mp.example/ticket",
+                        },
+                    }
+                ]
             },
         }
 
@@ -154,21 +178,37 @@ class PaymentCheckoutTests(unittest.TestCase):
                     "app.api.v1.pagamentos.criar_pagamento_pix",
                     return_value=pagamento_mock,
                 ) as criar_pix:
-                    resposta = pagar_com_pix(
-                        checkout,
-                        self.session,
-                        usuario,
-                    )
+                    with patch(
+                        "app.api.v1.pagamentos.consultar_pagamento",
+                        return_value=pagamento_consultado,
+                    ) as consultar:
+                        resposta = pagar_com_pix(
+                            checkout,
+                            self.session,
+                            usuario,
+                        )
 
         self.assertEqual(resposta.qr_code, "pix-copy-paste")
         self.assertEqual(resposta.pix_copia_cola, "pix-copy-paste")
         self.assertEqual(resposta.qr_code_base64, "encoded-qr")
+        self.assertEqual(resposta.ticket_url, "https://mp.example/ticket")
         self.assertEqual(resposta.pix_qr_code, resposta.qr_code)
         self.assertEqual(resposta.pedido_id, 1)
         self.assertEqual(resposta.valor_frete, 18.9)
         self.assertEqual(resposta.total, 38.9)
+        self.assertEqual(resposta.model_dump()["qr_code"], "pix-copy-paste")
+        self.assertEqual(resposta.model_dump()["qr_code_base64"], "encoded-qr")
+        self.assertEqual(
+            resposta.model_dump()["ticket_url"],
+            "https://mp.example/ticket",
+        )
         self.assertEqual(criar_pix.call_args.kwargs["valor_total"], 38.9)
         self.assertEqual(criar_pix.call_args.kwargs["nome"], "Ana da Silva")
+        consultar.assert_called_once_with("ORDER-PIX")
+        pedido_salvo = self.session.query(Pedido).filter_by(id=1).one()
+        self.assertEqual(pedido_salvo.pix_qr_code, "pix-copy-paste")
+        self.assertEqual(pedido_salvo.pix_qr_code_base64, "encoded-qr")
+        self.assertEqual(pedido_salvo.pix_ticket_url, "https://mp.example/ticket")
 
     def test_card_receives_order_total_including_freight(self):
         usuario = Usuario(
@@ -525,6 +565,70 @@ class PaymentCheckoutTests(unittest.TestCase):
             )
             self.assertEqual(variacao.estoque, 3)
             self.assertEqual(tarefas_duplicadas.tasks, [])
+
+    def test_payment_status_returns_and_persists_orders_pix_data(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        self.session.add(usuario)
+        self.session.commit()
+        order_id = "ORDTST-PIX-STATUS"
+        pedido = Pedido(
+            usuario_id=usuario.id,
+            total=25.5,
+            metodo_pagamento="pix",
+            status_pagamento="action_required",
+            mp_payment_id=order_id,
+        )
+        self.session.add(pedido)
+        self.session.commit()
+        resposta_mercado_pago = {
+            "id": order_id,
+            "status": "action_required",
+            "status_detail": "waiting_transfer",
+            "transactions": {
+                "payments": [
+                    {
+                        "id": "PAY-STATUS",
+                        "payment_method": {
+                            "id": "pix",
+                            "type": "bank_transfer",
+                            "qr_code": "status-pix-copy-paste",
+                            "qr_code_base64": "status-encoded-qr",
+                            "ticket_url": "https://mp.example/status-ticket",
+                        },
+                    }
+                ]
+            },
+        }
+
+        with patch(
+            "app.api.v1.pagamentos.consultar_pagamento",
+            return_value=resposta_mercado_pago,
+        ):
+            resposta = obter_status_pagamento(
+                order_id,
+                BackgroundTasks(),
+                self.session,
+                usuario,
+            )
+
+        payload = resposta.model_dump()
+        self.assertEqual(payload["qr_code"], "status-pix-copy-paste")
+        self.assertEqual(payload["qr_code_base64"], "status-encoded-qr")
+        self.assertEqual(
+            payload["ticket_url"],
+            "https://mp.example/status-ticket",
+        )
+        pedido_salvo = self.session.query(Pedido).filter_by(id=pedido.id).one()
+        self.assertEqual(pedido_salvo.pix_qr_code, "status-pix-copy-paste")
+        self.assertEqual(pedido_salvo.pix_qr_code_base64, "status-encoded-qr")
+        self.assertEqual(
+            pedido_salvo.pix_ticket_url,
+            "https://mp.example/status-ticket",
+        )
 
     def test_card_immediate_approval_schedules_email_with_primitive_snapshot(self):
         usuario = Usuario(

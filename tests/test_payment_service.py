@@ -12,6 +12,7 @@ from app.services.payment_service import (
     consultar_pagamento_legado,
     criar_pagamento_cartao,
     criar_pagamento_pix,
+    extrair_dados_pix,
     validar_configuracao_mp,
 )
 
@@ -37,6 +38,7 @@ class PaymentServiceTests(unittest.TestCase):
                                 "type": "bank_transfer",
                                 "qr_code": "pix-copy-paste",
                                 "qr_code_base64": "encoded-qr",
+                                "external_resource_url": "https://mp.example/ticket",
                             }
                         }
                     ]
@@ -83,6 +85,35 @@ class PaymentServiceTests(unittest.TestCase):
             {
                 "qr_code": "pix-copy-paste",
                 "qr_code_base64": "encoded-qr",
+                "ticket_url": "https://mp.example/ticket",
+            },
+        )
+        self.assertEqual(
+            extrair_dados_pix(order),
+            {
+                "qr_code": "pix-copy-paste",
+                "qr_code_base64": "encoded-qr",
+                "ticket_url": "https://mp.example/ticket",
+            },
+        )
+
+    def test_extracts_classic_pix_transaction_data_as_fallback(self):
+        response = {
+            "point_of_interaction": {
+                "transaction_data": {
+                    "qr_code": "legacy-copy-paste",
+                    "qr_code_base64": "legacy-encoded",
+                    "ticket_url": "https://mp.example/legacy-ticket",
+                }
+            }
+        }
+
+        self.assertEqual(
+            extrair_dados_pix(response),
+            {
+                "qr_code": "legacy-copy-paste",
+                "qr_code_base64": "legacy-encoded",
+                "ticket_url": "https://mp.example/legacy-ticket",
             },
         )
 

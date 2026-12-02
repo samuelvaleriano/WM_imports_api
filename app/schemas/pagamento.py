@@ -134,6 +134,7 @@ class PagamentoResponse(BaseModel):
     pix_qr_code: Optional[str] = None
     pix_qr_code_base64: Optional[str] = None
     qr_code: Optional[str] = None
+    ticket_url: Optional[str] = None
     pix_copia_cola: Optional[str] = None
     qr_code_base64: Optional[str] = None
     valor_frete: float = 0
@@ -141,8 +142,8 @@ class PagamentoResponse(BaseModel):
 
 
 class PagamentoPixResponse(PagamentoResponse):
-    qr_code: str
-    qr_code_base64: str
+    qr_code: Optional[str] = None
+    qr_code_base64: Optional[str] = None
 
 
 class PagamentoCartaoResponse(PagamentoResponse):
@@ -154,3 +155,6 @@ class StatusPagamentoResponse(BaseModel):
     payment_id: str
     status: str
     status_detail: Optional[str] = None
+    qr_code: Optional[str] = None
+    qr_code_base64: Optional[str] = None
+    ticket_url: Optional[str] = None

@@ -30,6 +30,7 @@ from app.services.payment_service import (
     consultar_pagamento,
     criar_pagamento_cartao,
     criar_pagamento_pix,
+    extrair_dados_pix,
     validar_configuracao_mp,
 )
 from app.services.frete_service import (
@@ -38,6 +39,7 @@ from app.services.frete_service import (
 )
 
 logger = logging.getLogger(__name__)
+mp_logger = logging.getLogger("uvicorn.error")
 router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
 
 
@@ -68,6 +70,35 @@ def _status_erro_gateway(erro: MercadoPagoAPIError) -> int:
     if erro.status_code in {400, 422}:
         return status.HTTP_422_UNPROCESSABLE_CONTENT
     return status.HTTP_502_BAD_GATEWAY
+
+
+def _registrar_pix_sem_qr(
+    pagamento: Dict[str, object],
+    qr_code: Optional[str],
+    contexto: str,
+) -> None:
+    if pagamento.get("status") != "action_required" or qr_code:
+        return
+    transacoes = pagamento.get("transactions")
+    pagamentos = (
+        transacoes.get("payments")
+        if isinstance(transacoes, dict)
+        else None
+    )
+    primeiro_pagamento = (
+        pagamentos[0]
+        if isinstance(pagamentos, list)
+        and pagamentos
+        and isinstance(pagamentos[0], dict)
+        else {}
+    )
+    mp_logger.warning(
+        "Mercado Pago retornou action_required sem qr_code no fluxo %s; "
+        "status_detail=%s, chaves de transactions.payments[0]=%s",
+        contexto,
+        pagamento.get("status_detail"),
+        sorted(primeiro_pagamento.keys()),
+    )
 
 
 def _mensagem_pagamento(status_pagamento: str) -> str:
@@ -457,8 +488,6 @@ def pagar_com_pix(
         ) from erro
 
     payment_id = pagamento.get("id")
-    interacao = pagamento.get("point_of_interaction") or {}
-    dados_transacao = interacao.get("transaction_data") or {}
     if not payment_id:
         _registrar_falha_pagamento(pedido, db)
         raise HTTPException(
@@ -467,6 +496,40 @@ def pagar_com_pix(
         )
 
     pedido.mp_payment_id = str(payment_id)
+    dados_pix = extrair_dados_pix(pagamento)
+    _registrar_pix_sem_qr(
+        pagamento,
+        dados_pix["qr_code"],
+        "criação síncrona",
+    )
+    if not dados_pix["qr_code"] or not dados_pix["qr_code_base64"]:
+        try:
+            order_atualizada = consultar_pagamento(str(payment_id))
+        except (MercadoPagoAPIError, MercadoPagoConfigurationError) as erro:
+            logger.warning(
+                "Não foi possível consultar imediatamente o QR Code PIX "
+                "do pedido %s: %s",
+                pedido.id,
+                erro,
+            )
+        else:
+            dados_pix_consulta = extrair_dados_pix(order_atualizada)
+            _registrar_pix_sem_qr(
+                order_atualizada,
+                dados_pix_consulta["qr_code"],
+                "consulta imediata",
+            )
+            dados_pix = {
+                campo: dados_pix[campo] or dados_pix_consulta[campo]
+                for campo in ("qr_code", "qr_code_base64", "ticket_url")
+            }
+            pagamento["status"] = order_atualizada.get(
+                "status", pagamento.get("status")
+            )
+            pagamento["status_detail"] = order_atualizada.get(
+                "status_detail", pagamento.get("status_detail")
+            )
+
     transacoes = pagamento.get("transactions") or {}
     pagamentos = transacoes.get("payments") if isinstance(transacoes, dict) else None
     if (
@@ -477,8 +540,9 @@ def pagar_com_pix(
     ):
         pedido.mp_transaction_id = str(pagamentos[0]["id"])
     pedido.status_pagamento = str(pagamento.get("status", "pending"))
-    pedido.pix_qr_code = dados_transacao.get("qr_code")
-    pedido.pix_qr_code_base64 = dados_transacao.get("qr_code_base64")
+    pedido.pix_qr_code = dados_pix["qr_code"]
+    pedido.pix_qr_code_base64 = dados_pix["qr_code_base64"]
+    pedido.pix_ticket_url = dados_pix["ticket_url"]
     if pedido.status_pagamento in {"rejected", "failed"}:
         detalhe = (
             pagamento.get("status_detail")
@@ -489,12 +553,6 @@ def pagar_com_pix(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(detalhe),
-        )
-    if not pedido.pix_qr_code or not pedido.pix_qr_code_base64:
-        _registrar_falha_pagamento(pedido, db)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="O Mercado Pago não retornou o código e a imagem do QR Code PIX.",
         )
     if pedido.status_pagamento == "approved":
         _marcar_pedido_pago(pedido)
@@ -508,6 +566,7 @@ def pagar_com_pix(
         pix_qr_code=pedido.pix_qr_code,
         pix_qr_code_base64=pedido.pix_qr_code_base64,
         qr_code=pedido.pix_qr_code,
+        ticket_url=pedido.pix_ticket_url,
         pix_copia_cola=pedido.pix_qr_code,
         qr_code_base64=pedido.pix_qr_code_base64,
         valor_frete=pedido.valor_frete,
@@ -672,6 +731,13 @@ def obter_status_pagamento(
             detail="O Mercado Pago não retornou o status do pagamento.",
         )
 
+    dados_pix = extrair_dados_pix(pagamento)
+    _registrar_pix_sem_qr(pagamento, dados_pix["qr_code"], "consulta de status")
+    pedido.pix_qr_code = dados_pix["qr_code"] or pedido.pix_qr_code
+    pedido.pix_qr_code_base64 = (
+        dados_pix["qr_code_base64"] or pedido.pix_qr_code_base64
+    )
+    pedido.pix_ticket_url = dados_pix["ticket_url"] or pedido.pix_ticket_url
     pedido.status_pagamento = str(status_pagamento)
     if pedido.status_pagamento == "approved":
         _marcar_pedido_pago(pedido)
@@ -686,4 +752,7 @@ def obter_status_pagamento(
         payment_id=payment_id,
         status=pedido.status_pagamento,
         status_detail=pagamento.get("status_detail"),
+        qr_code=pedido.pix_qr_code,
+        qr_code_base64=pedido.pix_qr_code_base64,
+        ticket_url=pedido.pix_ticket_url,
     )

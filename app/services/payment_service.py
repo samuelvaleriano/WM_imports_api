@@ -77,6 +77,55 @@ def _mensagem_erro_provedor(codigo_http: Any, resposta: Any) -> str:
     return mensagem
 
 
+def extrair_dados_pix(resposta: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    transacoes = resposta.get("transactions")
+    pagamentos = transacoes.get("payments") if isinstance(transacoes, dict) else None
+    pagamento = (
+        pagamentos[0]
+        if isinstance(pagamentos, list)
+        and pagamentos
+        and isinstance(pagamentos[0], dict)
+        else {}
+    )
+    metodo_pagamento = pagamento.get("payment_method")
+    metodo_pagamento = (
+        metodo_pagamento if isinstance(metodo_pagamento, dict) else {}
+    )
+    interacao = resposta.get("point_of_interaction")
+    interacao = interacao if isinstance(interacao, dict) else {}
+    dados_transacao = interacao.get("transaction_data")
+    dados_transacao = (
+        dados_transacao if isinstance(dados_transacao, dict) else {}
+    )
+
+    def primeiro_texto(*valores: Any) -> Optional[str]:
+        return next(
+            (
+                valor
+                for valor in valores
+                if isinstance(valor, str) and valor.strip()
+            ),
+            None,
+        )
+
+    return {
+        "qr_code": primeiro_texto(
+            metodo_pagamento.get("qr_code"),
+            dados_transacao.get("qr_code"),
+        ),
+        "qr_code_base64": primeiro_texto(
+            metodo_pagamento.get("qr_code_base64"),
+            dados_transacao.get("qr_code_base64"),
+        ),
+        "ticket_url": primeiro_texto(
+            metodo_pagamento.get("ticket_url"),
+            metodo_pagamento.get("external_resource_url"),
+            dados_transacao.get("ticket_url"),
+            dados_transacao.get("external_resource_url"),
+        ),
+    }
+
+
 def _normalizar_order(order: Dict[str, Any]) -> Dict[str, Any]:
     status_order = order.get("status")
     if status_order == "processed":
@@ -99,17 +148,19 @@ def _normalizar_order(order: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(payments, list) and payments and isinstance(payments[0], dict):
         if not order.get("status_detail") and payments[0].get("status_detail"):
             order["status_detail"] = payments[0]["status_detail"]
-        payment_method = payments[0].get("payment_method")
-        if isinstance(payment_method, dict):
-            qr_code = payment_method.get("qr_code")
-            qr_code_base64 = payment_method.get("qr_code_base64")
-            if qr_code or qr_code_base64:
-                order["point_of_interaction"] = {
-                    "transaction_data": {
-                        "qr_code": qr_code,
-                        "qr_code_base64": qr_code_base64,
-                    }
-                }
+    dados_pix = extrair_dados_pix(order)
+    if any(dados_pix.values()):
+        interacao = order.setdefault("point_of_interaction", {})
+        if not isinstance(interacao, dict):
+            interacao = {}
+            order["point_of_interaction"] = interacao
+        dados_transacao = interacao.setdefault("transaction_data", {})
+        if not isinstance(dados_transacao, dict):
+            dados_transacao = {}
+            interacao["transaction_data"] = dados_transacao
+        for campo, valor in dados_pix.items():
+            if valor and not dados_transacao.get(campo):
+                dados_transacao[campo] = valor
     return order
 
 
