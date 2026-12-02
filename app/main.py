@@ -2,12 +2,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect, text
 
-from app.db.database import engine, Base
+from app.db.database import engine, Base, SessionLocal
 import app.db.models as models
 
 from app.api.v1.auth import router as auth_router
 from app.api.v1.admin import router as admin_router
 from app.api.v1.cep import router as cep_router
+from app.api.v1.frete import router as frete_router
 from app.api.v1.produtos import router as produtos_router
 from app.api.v1.pagamentos import router as pagamentos_router
 from app.api.webhooks import router as webhooks_router
@@ -23,6 +24,30 @@ if "usuarios" in inspect(engine).get_table_names():
             )
 if "produtos" in inspect(engine).get_table_names():
     colunas_produto = {coluna["name"] for coluna in inspect(engine).get_columns("produtos")}
+    if "estoque" not in colunas_produto:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE produtos ADD COLUMN IF NOT EXISTS "
+                    "estoque INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+            connection.execute(
+                text(
+                    "UPDATE produtos SET estoque = COALESCE("
+                    "(SELECT SUM(variacoes_produto.estoque) "
+                    "FROM variacoes_produto "
+                    "WHERE variacoes_produto.produto_id = produtos.id), 0)"
+                )
+            )
+    if "inativo_por_estoque" not in colunas_produto:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE produtos ADD COLUMN IF NOT EXISTS "
+                    "inativo_por_estoque BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
     if "imagem_url" not in colunas_produto:
         with engine.begin() as connection:
             connection.execute(
@@ -36,6 +61,29 @@ if "produtos" in inspect(engine).get_table_names():
                     "desconto_percentual DOUBLE PRECISION NOT NULL DEFAULT 0"
                 )
             )
+    if "imagens" not in colunas_produto:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE produtos ADD COLUMN IF NOT EXISTS "
+                    "imagens JSON NOT NULL DEFAULT '[]'"
+                )
+            )
+        with SessionLocal() as db:
+            for produto in db.query(models.Produto).yield_per(250):
+                galeria = list(produto.imagens_galeria or [])
+                capa = produto.imagem_url or produto.imagem_capa
+                imagens = (
+                    galeria
+                    if capa and galeria and galeria[0] == capa
+                    else ([capa] if capa else []) + galeria
+                )
+                produto.imagens = imagens
+                if imagens:
+                    produto.imagem_url = imagens[0]
+                    produto.imagem_capa = imagens[0]
+                    produto.imagens_galeria = imagens[1:]
+            db.commit()
     if "imagens_galeria" not in colunas_produto:
         with engine.begin() as connection:
             connection.execute(
@@ -76,27 +124,33 @@ if "pedidos" in inspect(engine).get_table_names():
     colunas_pedido = {
         coluna["name"] for coluna in inspect(engine).get_columns("pedidos")
     }
-    if "mp_transaction_id" not in colunas_pedido:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS "
-                    "mp_transaction_id VARCHAR(100)"
+    novas_colunas_pedido = {
+        "mp_transaction_id": "VARCHAR(100)",
+        "endereco_entrega": "TEXT",
+        "valor_frete": "DOUBLE PRECISION NOT NULL DEFAULT 0",
+        "notificacao_pagamento_enfileirada": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "status_entrega": (
+            "VARCHAR(30) NOT NULL DEFAULT 'aguardando_envio'"
+        ),
+        "modalidade_frete": "VARCHAR(100)",
+        "prazo_entrega_dias": "INTEGER",
+        "data_pagamento": "TIMESTAMP WITH TIME ZONE",
+        "data_limite_entrega": "TIMESTAMP WITH TIME ZONE",
+        "data_envio": "TIMESTAMP WITH TIME ZONE",
+        "data_entrega": "TIMESTAMP WITH TIME ZONE",
+        "motivo_cancelamento": "TEXT",
+        "data_cancelamento": "TIMESTAMP WITH TIME ZONE",
+        "email_cancelamento_enviado": "BOOLEAN NOT NULL DEFAULT FALSE",
+    }
+    for nome_coluna, tipo_coluna in novas_colunas_pedido.items():
+        if nome_coluna not in colunas_pedido:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        f"ALTER TABLE pedidos ADD COLUMN "
+                        f"{nome_coluna} {tipo_coluna}"
+                    )
                 )
-            )
-    if "endereco_entrega" not in colunas_pedido:
-        with engine.begin() as connection:
-            connection.execute(
-                text("ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS endereco_entrega TEXT")
-            )
-    if "notificacao_pagamento_enfileirada" not in colunas_pedido:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS "
-                    "notificacao_pagamento_enfileirada BOOLEAN NOT NULL DEFAULT FALSE"
-                )
-            )
     with engine.begin() as connection:
         connection.execute(
             text(
@@ -128,6 +182,7 @@ app.include_router(auth_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api")
 app.include_router(cep_router, prefix="/api/v1")
+app.include_router(frete_router, prefix="/api/v1")
 app.include_router(produtos_router, prefix="/api/v1")
 app.include_router(pagamentos_router, prefix="/api/v1")
 app.include_router(webhooks_router)

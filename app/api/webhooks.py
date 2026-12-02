@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.v1.pagamentos import (
     _baixar_estoque,
+    _marcar_pedido_pago,
     _preparar_notificacao_pedido,
 )
 from app.db.database import get_db
@@ -185,16 +186,22 @@ def _processar_notificacao(
 
     if pedido.status_pagamento == "approved":
         if novo_status != "cancelled":
+            pagamento_atualizado = _marcar_pedido_pago(pedido)
             dados_email = _preparar_notificacao_pedido(pedido, db)
-            if dados_email is not None:
+            if dados_email is not None or pagamento_atualizado:
                 db.commit()
-            return True, dados_email is not None, dados_email
+            return (
+                True,
+                dados_email is not None or pagamento_atualizado,
+                dados_email,
+            )
     elif pedido.status_pagamento == novo_status:
         return True, False, None
 
     pedido.status_pagamento = novo_status
 
     if novo_status == "approved":
+        _marcar_pedido_pago(pedido)
         _baixar_estoque(pedido, db)
     dados_email = _preparar_notificacao_pedido(pedido, db)
     db.commit()

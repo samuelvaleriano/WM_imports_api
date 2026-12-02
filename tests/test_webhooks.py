@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
@@ -153,6 +154,8 @@ class MercadoPagoWebhookTests(unittest.TestCase):
     def test_order_notification_approves_order_and_decrements_stock_once(self):
         order_id = "ORDABC123"
         self.pedido.mp_payment_id = order_id
+        self.pedido.prazo_entrega_dias = 3
+        self.pedido.modalidade_frete = "PAC"
         self.session.commit()
         event = {
             "type": "order",
@@ -219,6 +222,11 @@ class MercadoPagoWebhookTests(unittest.TestCase):
         self.assertIn("Ana Silva", email_lojista["html"])
         self.assertIn("ana@example.com", email_lojista["html"])
         self.assertIn("PAY123", email_lojista["html"])
+        self.assertIn("Modalidade de frete", email_lojista["html"])
+        self.assertIn("PAC", email_lojista["html"])
+        self.assertIn("Prazo estimado", email_lojista["html"])
+        self.assertIn("Data Limite de Entrega", email_lojista["html"])
+        self.assertIn("Data do pagamento", email_lojista["html"])
         self.assertEqual(
             email_lojista["subject"],
             "Nova Venda Realizada - Pedido #1 (R$ 20,00)",
@@ -230,6 +238,12 @@ class MercadoPagoWebhookTests(unittest.TestCase):
         variacao = self.session.get(VariacaoProduto, self.variation_id)
         self.assertEqual(pedido.status_pagamento, "approved")
         self.assertEqual(pedido.mp_transaction_id, "PAY123")
+        self.assertEqual(pedido.status_entrega, "aguardando_envio")
+        self.assertIsNotNone(pedido.data_pagamento)
+        self.assertEqual(
+            pedido.data_limite_entrega - pedido.data_pagamento,
+            timedelta(days=3),
+        )
         self.assertTrue(pedido.estoque_baixado)
         self.assertEqual(variacao.estoque, 3)
 

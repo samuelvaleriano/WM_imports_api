@@ -4,6 +4,7 @@ from typing import List, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.db.models import TamanhoEnum
+from app.schemas.frete import normalizar_cep
 
 
 class ItemPedidoCreate(BaseModel):
@@ -27,8 +28,34 @@ class ItemPedidoCreate(BaseModel):
 
 class CheckoutBase(BaseModel):
     itens: List[ItemPedidoCreate] = Field(min_length=1)
+    nome: Optional[str] = Field(default=None, max_length=150)
     cpf: str
+    valor_total: Optional[float] = Field(default=None, gt=0)
+    total: Optional[float] = Field(default=None, gt=0)
+    amount: Optional[float] = Field(default=None, gt=0)
+    subtotal: Optional[float] = Field(default=None, ge=0)
     endereco_entrega: Optional[str] = Field(default=None, max_length=2000)
+    cep: Optional[str] = None
+    frete_id: Optional[str] = Field(default=None, min_length=1)
+    frete_opcao: Optional[str] = Field(default=None, min_length=1)
+    valor_frete: float = Field(default=0, ge=0)
+    modalidade_frete: Optional[str] = Field(default=None, max_length=100)
+    prazo_entrega_dias: Optional[int] = Field(default=None, ge=0)
+
+    @field_validator("cep")
+    @classmethod
+    def validar_cep(cls, valor: Optional[str]) -> Optional[str]:
+        if valor is None:
+            return None
+        return normalizar_cep(valor)
+
+    @field_validator("nome")
+    @classmethod
+    def normalizar_nome(cls, valor: Optional[str]) -> Optional[str]:
+        if valor is None:
+            return None
+        nome = " ".join(valor.split())
+        return nome or None
 
     @field_validator("cpf")
     @classmethod
@@ -58,6 +85,35 @@ class CheckoutBase(BaseModel):
         endereco = valor.strip()
         return endereco or None
 
+    @field_validator("modalidade_frete")
+    @classmethod
+    def normalizar_modalidade_frete(cls, valor: Optional[str]) -> Optional[str]:
+        if valor is None:
+            return None
+        modalidade = valor.strip()
+        return modalidade or None
+
+    @model_validator(mode="after")
+    def validar_opcao_frete(self):
+        if self.frete_id and self.frete_opcao and self.frete_id != self.frete_opcao:
+            raise ValueError("frete_id e frete_opcao devem identificar a mesma opção.")
+        if self.frete_id is None:
+            self.frete_id = self.frete_opcao
+
+        totais_enviados = [
+            valor
+            for valor in (self.valor_total, self.total, self.amount)
+            if valor is not None
+        ]
+        if len({round(valor, 2) for valor in totais_enviados}) > 1:
+            raise ValueError("Informe apenas um total ou valores iguais.")
+
+        if bool(self.cep) != bool(self.frete_id):
+            raise ValueError("Informe o CEP e a opção de frete juntos.")
+        if self.valor_frete > 0 and not self.frete_id:
+            raise ValueError("Selecione uma opção de frete válida.")
+        return self
+
 
 class PagamentoPixCreate(CheckoutBase):
     pass
@@ -73,9 +129,24 @@ class PagamentoResponse(BaseModel):
     pedido_id: int
     payment_id: str
     status: str
+    mensagem: Optional[str] = None
     status_detail: Optional[str] = None
     pix_qr_code: Optional[str] = None
     pix_qr_code_base64: Optional[str] = None
+    qr_code: Optional[str] = None
+    pix_copia_cola: Optional[str] = None
+    qr_code_base64: Optional[str] = None
+    valor_frete: float = 0
+    total: Optional[float] = None
+
+
+class PagamentoPixResponse(PagamentoResponse):
+    qr_code: str
+    qr_code_base64: str
+
+
+class PagamentoCartaoResponse(PagamentoResponse):
+    mensagem: str
 
 
 class StatusPagamentoResponse(BaseModel):

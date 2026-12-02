@@ -1,6 +1,6 @@
 import os
 from uuid import uuid4
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import requests
 
@@ -16,7 +16,9 @@ class MercadoPagoConfigurationError(Exception):
 
 
 class MercadoPagoAPIError(Exception):
-    pass
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _access_token() -> str:
@@ -95,6 +97,8 @@ def _normalizar_order(order: Dict[str, Any]) -> Dict[str, Any]:
     transactions = order.get("transactions")
     payments = transactions.get("payments") if isinstance(transactions, dict) else None
     if isinstance(payments, list) and payments and isinstance(payments[0], dict):
+        if not order.get("status_detail") and payments[0].get("status_detail"):
+            order["status_detail"] = payments[0]["status_detail"]
         payment_method = payments[0].get("payment_method")
         if isinstance(payment_method, dict):
             qr_code = payment_method.get("qr_code")
@@ -129,7 +133,8 @@ def _extrair_order(
         and not order_recusada
     ) or not isinstance(order, dict):
         raise MercadoPagoAPIError(
-            _mensagem_erro_provedor(resposta.status_code, order)
+            _mensagem_erro_provedor(resposta.status_code, order),
+            status_code=resposta.status_code,
         )
     if order_recusada and not order.get("status"):
         order["status"] = "failed"

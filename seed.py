@@ -64,6 +64,10 @@ CATALOGO_PADRAO = {
         "Europa": [],
     },
     "Retrô": {},
+    "Masculino": {},
+    "Feminino": {},
+    "Infantil": {},
+    "Lançamentos": {},
     "Femininas": {},
 }
 
@@ -216,6 +220,7 @@ def popular_banco():
         var_g = VariacaoProduto(produto_id=camisa.id, tamanho=TamanhoEnum.G, estoque=10)
         var_gg = VariacaoProduto(produto_id=camisa.id, tamanho=TamanhoEnum.GG, estoque=5)
         db.add_all([var_g, var_gg])
+        camisa.estoque = var_g.estoque + var_gg.estoque
         db.commit()
 
         print("Dados de teste inseridos com sucesso!")

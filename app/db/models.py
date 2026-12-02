@@ -92,9 +92,14 @@ class Produto(Base):
     desconto_percentual = Column(Float, nullable=False, default=0, server_default="0")
     imagem_capa = Column(String(255), nullable=False)
     imagem_url = Column(String(500), nullable=True)
+    imagens = Column(JSON, nullable=False, default=list, server_default="[]")
     imagens_galeria = Column(JSON, nullable=False, default=list, server_default="[]")
     modelo_3d_url = Column(String(1000), nullable=True)
+    estoque = Column(Integer, nullable=False, default=0, server_default="0")
     ativo = Column(Boolean, default=True)
+    inativo_por_estoque = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
     time = relationship("Time", back_populates="produtos")
     variacoes = relationship("VariacaoProduto", back_populates="produto", cascade="all, delete-orphan")
@@ -116,6 +121,24 @@ class Pedido(Base):
     id = Column(Integer, primary_key=True, index=True)
     usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=False, index=True)
     total = Column(Float, nullable=False)
+    valor_frete = Column(Float, nullable=False, default=0, server_default="0")
+    status_entrega = Column(
+        String(30),
+        nullable=False,
+        default="aguardando_envio",
+        server_default="aguardando_envio",
+    )
+    modalidade_frete = Column(String(100), nullable=True)
+    prazo_entrega_dias = Column(Integer, nullable=True)
+    data_pagamento = Column(DateTime(timezone=True), nullable=True)
+    data_limite_entrega = Column(DateTime(timezone=True), nullable=True)
+    data_envio = Column(DateTime(timezone=True), nullable=True)
+    data_entrega = Column(DateTime(timezone=True), nullable=True)
+    motivo_cancelamento = Column(Text, nullable=True)
+    data_cancelamento = Column(DateTime(timezone=True), nullable=True)
+    email_cancelamento_enviado = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     metodo_pagamento = Column(String(20), nullable=False)
     status_pagamento = Column(String(30), nullable=False, default="pending")
     mp_payment_id = Column(String(100), unique=True, nullable=True, index=True)

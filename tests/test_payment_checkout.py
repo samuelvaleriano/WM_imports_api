@@ -1,5 +1,7 @@
 import asyncio
+import os
 import unittest
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 from fastapi import BackgroundTasks, HTTPException
@@ -10,15 +12,18 @@ from app.api.v1.pagamentos import (
     _criar_pedido,
     obter_status_pagamento,
     pagar_com_cartao,
+    pagar_com_pix,
 )
 from app.db.database import Base
 from app.db.models import (
+    Pedido,
     Produto,
     TamanhoEnum,
     Usuario,
     VariacaoProduto,
 )
 from app.schemas.pagamento import PagamentoCartaoCreate, PagamentoPixCreate
+from app.services.payment_service import MercadoPagoAPIError
 
 
 class PaymentCheckoutTests(unittest.TestCase):
@@ -66,6 +71,298 @@ class PaymentCheckoutTests(unittest.TestCase):
         self.assertEqual(len(pedido.itens), 1)
         self.assertEqual(pedido.itens[0].quantidade, 2)
         self.assertEqual(variacao.estoque, 5)
+
+    def test_order_total_includes_server_calculated_freight(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=20.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        variacao = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=2,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, variacao])
+        self.session.commit()
+
+        checkout = PagamentoPixCreate(
+            itens=[{"variacao_id": variacao.id, "quantidade": 1}],
+            cpf="52998224725",
+            total=38.9,
+            subtotal=20,
+            cep="01001-000",
+            frete_opcao="pac",
+        )
+        with patch.dict(os.environ, {"FRETE_GRATIS_MINIMO": ""}):
+            pedido = _criar_pedido(checkout, "pix", usuario, self.session)
+
+        self.assertEqual(pedido.valor_frete, 18.9)
+        self.assertEqual(pedido.total, 38.9)
+
+    def test_pix_response_includes_legacy_and_frontend_qr_fields(self):
+        usuario = Usuario(
+            nome="Ana",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=20.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        variacao = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=2,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, variacao])
+        self.session.commit()
+        checkout = PagamentoPixCreate(
+            itens=[{"variacao_id": variacao.id, "quantidade": 1}],
+            nome="  Ana   da Silva  ",
+            cpf="52998224725",
+            valor_total=38.9,
+            subtotal=20,
+            cep="01001-000",
+            frete_opcao="pac",
+        )
+        pagamento_mock = {
+            "id": "ORDER-PIX",
+            "status": "pending",
+            "status_detail": "pending_waiting_transfer",
+            "point_of_interaction": {
+                "transaction_data": {
+                    "qr_code": "pix-copy-paste",
+                    "qr_code_base64": "encoded-qr",
+                }
+            },
+        }
+
+        with patch.dict(os.environ, {"FRETE_GRATIS_MINIMO": ""}):
+            with patch("app.api.v1.pagamentos.validar_configuracao_mp"):
+                with patch(
+                    "app.api.v1.pagamentos.criar_pagamento_pix",
+                    return_value=pagamento_mock,
+                ) as criar_pix:
+                    resposta = pagar_com_pix(
+                        checkout,
+                        self.session,
+                        usuario,
+                    )
+
+        self.assertEqual(resposta.qr_code, "pix-copy-paste")
+        self.assertEqual(resposta.pix_copia_cola, "pix-copy-paste")
+        self.assertEqual(resposta.qr_code_base64, "encoded-qr")
+        self.assertEqual(resposta.pix_qr_code, resposta.qr_code)
+        self.assertEqual(resposta.pedido_id, 1)
+        self.assertEqual(resposta.valor_frete, 18.9)
+        self.assertEqual(resposta.total, 38.9)
+        self.assertEqual(criar_pix.call_args.kwargs["valor_total"], 38.9)
+        self.assertEqual(criar_pix.call_args.kwargs["nome"], "Ana da Silva")
+
+    def test_card_receives_order_total_including_freight(self):
+        usuario = Usuario(
+            nome="Ana",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=20.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        variacao = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=2,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, variacao])
+        self.session.commit()
+        checkout = PagamentoCartaoCreate(
+            itens=[{"variacao_id": variacao.id, "quantidade": 1}],
+            nome="Ana Silva",
+            cpf="52998224725",
+            amount=38.9,
+            subtotal=20,
+            cep="01001-000",
+            frete_opcao="pac",
+            token="token-seguro",
+            installments=1,
+            payment_method_id="visa",
+        )
+
+        with patch.dict(os.environ, {"FRETE_GRATIS_MINIMO": ""}):
+            with patch("app.api.v1.pagamentos.validar_configuracao_mp"):
+                with patch(
+                    "app.api.v1.pagamentos.criar_pagamento_cartao",
+                    return_value={"id": "ORDER-CARD-FRETE", "status": "pending"},
+                ) as criar_cartao:
+                    resposta = pagar_com_cartao(
+                        checkout,
+                        BackgroundTasks(),
+                        self.session,
+                        usuario,
+                    )
+
+        self.assertEqual(resposta.total, 38.9)
+        self.assertEqual(resposta.valor_frete, 18.9)
+        self.assertEqual(
+            resposta.mensagem,
+            "Pagamento enviado e aguardando confirmação.",
+        )
+        self.assertEqual(criar_cartao.call_args.kwargs["valor_total"], 38.9)
+        self.assertEqual(criar_cartao.call_args.kwargs["nome"], "Ana Silva")
+
+    def test_card_decline_returns_gateway_detail_and_saves_failed_order(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=20.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        variacao = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=2,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, variacao])
+        self.session.commit()
+        checkout = PagamentoCartaoCreate(
+            itens=[{"variacao_id": variacao.id, "quantidade": 1}],
+            cpf="52998224725",
+            token="token-seguro",
+            installments=1,
+            payment_method_id="visa",
+        )
+
+        with patch("app.api.v1.pagamentos.validar_configuracao_mp"):
+            with patch(
+                "app.api.v1.pagamentos.criar_pagamento_cartao",
+                return_value={
+                    "id": "ORDER-CARD-DECLINED",
+                    "status": "rejected",
+                    "status_detail": "cc_rejected_other_reason",
+                },
+            ):
+                with self.assertRaises(HTTPException) as erro:
+                    pagar_com_cartao(
+                        checkout,
+                        BackgroundTasks(),
+                        self.session,
+                        usuario,
+                    )
+
+        self.assertEqual(erro.exception.status_code, 400)
+        self.assertEqual(erro.exception.detail, "cc_rejected_other_reason")
+        pedido = self.session.query(Pedido).filter_by(
+            mp_payment_id="ORDER-CARD-DECLINED"
+        ).one()
+        self.assertEqual(pedido.status_pagamento, "failed")
+
+    def test_card_gateway_validation_error_returns_real_message_as_422(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=20.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+            variacoes=[
+                VariacaoProduto(tamanho=TamanhoEnum.M, estoque=2),
+            ],
+        )
+        self.session.add_all([usuario, produto])
+        self.session.commit()
+        checkout = PagamentoCartaoCreate(
+            itens=[
+                {
+                    "variacao_id": produto.variacoes[0].id,
+                    "quantidade": 1,
+                }
+            ],
+            cpf="52998224725",
+            token="token-seguro",
+            installments=1,
+            payment_method_id="visa",
+        )
+        mensagem = "Mercado Pago respondeu HTTP 400. Invalid payer data."
+
+        with patch("app.api.v1.pagamentos.validar_configuracao_mp"):
+            with patch(
+                "app.api.v1.pagamentos.criar_pagamento_cartao",
+                side_effect=MercadoPagoAPIError(mensagem, status_code=400),
+            ):
+                with self.assertRaises(HTTPException) as erro:
+                    pagar_com_cartao(
+                        checkout,
+                        BackgroundTasks(),
+                        self.session,
+                        usuario,
+                    )
+
+        self.assertEqual(erro.exception.status_code, 422)
+        self.assertEqual(erro.exception.detail, mensagem)
+
+    def test_payment_rejects_invalid_payer_email_and_incomplete_name(self):
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=20.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+            variacoes=[
+                VariacaoProduto(tamanho=TamanhoEnum.M, estoque=2),
+            ],
+        )
+        invalid_users = [
+            Usuario(
+                nome="Ana Silva",
+                email="not-an-email",
+                hashed_password="not-used",
+            ),
+            Usuario(
+                nome="Ana",
+                email="ana@example.com",
+                hashed_password="not-used",
+            ),
+        ]
+        self.session.add_all([produto, *invalid_users])
+        self.session.commit()
+        variacao_id = produto.variacoes[0].id
+        checkout = PagamentoPixCreate(
+            itens=[{"variacao_id": variacao_id, "quantidade": 1}],
+            cpf="52998224725",
+        )
+
+        for usuario in invalid_users:
+            with self.subTest(email=usuario.email, nome=usuario.nome):
+                with self.assertRaises(HTTPException) as erro:
+                    pagar_com_pix(checkout, self.session, usuario)
+                self.assertEqual(erro.exception.status_code, 422)
+
+        self.assertEqual(self.session.query(Pedido).count(), 0)
 
     def test_checkout_resolves_exact_product_and_size(self):
         usuario = Usuario(
@@ -189,6 +486,8 @@ class PaymentCheckoutTests(unittest.TestCase):
             cpf="52998224725",
         )
         pedido = _criar_pedido(checkout, "pix", usuario, self.session)
+        pedido.modalidade_frete = "PAC"
+        pedido.prazo_entrega_dias = 1
         order_id = "ORDTST01M8AQV89XC3XMBZRN8QB33VHN"
         pedido.mp_payment_id = order_id
         pedido.status_pagamento = "approved"
@@ -213,6 +512,11 @@ class PaymentCheckoutTests(unittest.TestCase):
             self.assertEqual(variacao.estoque, 3)
             self.assertEqual(len(tarefas_email.tasks), 1)
             self.assertTrue(pedido.notificacao_pagamento_enfileirada)
+            dados_email = tarefas_email.tasks[0].args[0]
+            self.assertEqual(dados_email.modalidade_frete, "PAC")
+            self.assertEqual(dados_email.prazo_entrega_dias, 1)
+            self.assertIsNotNone(dados_email.data_pagamento)
+            self.assertIsNotNone(dados_email.data_limite_entrega)
 
             consulta.assert_called_once_with(order_id)
             tarefas_duplicadas = BackgroundTasks()
@@ -234,6 +538,7 @@ class PaymentCheckoutTests(unittest.TestCase):
             preco=10.0,
             desconto_percentual=0.0,
             imagem_capa="camisa.png",
+            imagem_url="https://cdn.example.com/camisa.png",
             ativo=True,
         )
         variacao = VariacaoProduto(
@@ -251,6 +556,8 @@ class PaymentCheckoutTests(unittest.TestCase):
             installments=1,
             payment_method_id="visa",
             endereco_entrega="Rua das Flores, 123, Centro, São Paulo - SP",
+            modalidade_frete="SEDEX",
+            prazo_entrega_dias=2,
         )
         tarefas = BackgroundTasks()
         resposta_mp = {
@@ -291,11 +598,35 @@ class PaymentCheckoutTests(unittest.TestCase):
         self.assertEqual(dados_email.itens[0].preco_unitario, 10.0)
         self.assertEqual(dados_email.itens[0].subtotal, 20.0)
         self.assertEqual(
+            dados_email.itens[0].imagem_url,
+            "https://cdn.example.com/camisa.png",
+        )
+        self.assertEqual(
             dados_email.endereco_entrega,
             "Rua das Flores, 123, Centro, São Paulo - SP",
         )
         self.assertEqual(dados_email.total, 20.0)
         self.assertEqual(dados_email.mp_transaction_id, "PAY-CARD")
+        self.assertEqual(dados_email.transaction_id, "PAY-CARD")
+        self.assertEqual(dados_email.modalidade_frete, "SEDEX")
+        self.assertEqual(dados_email.prazo_entrega_dias, 2)
+        self.assertEqual(dados_email.valor_frete, 0.0)
+        self.assertRegex(
+            dados_email.data_pagamento,
+            r"\d{2}/\d{2}/\d{4} às \d{2}:\d{2}",
+        )
+        self.assertRegex(dados_email.data_limite_entrega, r"\d{2}/\d{2}/\d{4}")
+        pedido_pago = self.session.query(Pedido).filter_by(
+            mp_payment_id="ORDER-CARD"
+        ).one()
+        self.assertEqual(pedido_pago.modalidade_frete, "SEDEX")
+        self.assertEqual(pedido_pago.prazo_entrega_dias, 2)
+        self.assertEqual(pedido_pago.status_entrega, "aguardando_envio")
+        self.assertIsNotNone(pedido_pago.data_pagamento)
+        self.assertEqual(
+            pedido_pago.data_limite_entrega - pedido_pago.data_pagamento,
+            timedelta(days=2),
+        )
 
 
 if __name__ == "__main__":

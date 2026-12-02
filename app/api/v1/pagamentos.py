@@ -4,6 +4,7 @@ import logging
 from typing import Dict, Optional, Tuple
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_user
@@ -11,15 +12,18 @@ from app.db.database import get_db
 from app.db.models import ItemPedido, Pedido, Produto, Usuario, VariacaoProduto
 from app.schemas.pagamento import (
     PagamentoCartaoCreate,
+    PagamentoCartaoResponse,
     PagamentoPixCreate,
-    PagamentoResponse,
+    PagamentoPixResponse,
     StatusPagamentoResponse,
 )
 from app.services.email_service import (
     DadosPedidoEmail,
     ItemEmail,
     enviar_notificacoes_pedido,
+    normalizar_imagem_url,
 )
+from app.services.inventory_service import sincronizar_estoque_produto
 from app.services.payment_service import (
     MercadoPagoAPIError,
     MercadoPagoConfigurationError,
@@ -28,9 +32,50 @@ from app.services.payment_service import (
     criar_pagamento_pix,
     validar_configuracao_mp,
 )
+from app.services.frete_service import (
+    FreteConfigurationError,
+    calcular_opcoes_frete,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
+
+
+def _validar_pagador(
+    usuario: Usuario,
+    nome_checkout: Optional[str] = None,
+) -> Tuple[str, str]:
+    try:
+        email = str(TypeAdapter(EmailStr).validate_python((usuario.email or "").strip()))
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="O e-mail cadastrado não é válido para o pagamento.",
+        ) from error
+
+    nome = " ".join((nome_checkout or usuario.nome or "").split())
+    if len(nome.split()) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Informe nome e sobrenome para o pagamento.",
+        )
+    return email, nome
+
+
+def _status_erro_gateway(erro: MercadoPagoAPIError) -> int:
+    if erro.status_code == 402:
+        return status.HTTP_400_BAD_REQUEST
+    if erro.status_code in {400, 422}:
+        return status.HTTP_422_UNPROCESSABLE_CONTENT
+    return status.HTTP_502_BAD_GATEWAY
+
+
+def _mensagem_pagamento(status_pagamento: str) -> str:
+    if status_pagamento == "approved":
+        return "Pagamento aprovado."
+    if status_pagamento in {"pending", "in_process", "created"}:
+        return "Pagamento enviado e aguardando confirmação."
+    return f"Pagamento finalizado com status: {status_pagamento}."
 
 
 def _criar_pedido(
@@ -76,7 +121,7 @@ def _criar_pedido(
             and variacao.tamanho != item.tamanho
         ):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     "A variação informada não corresponde ao produto e tamanho "
                     "solicitados."
@@ -119,19 +164,82 @@ def _criar_pedido(
         total += preco * quantidade
         variacoes[variacao_id] = (variacao, produto, quantidade, preco)
 
-    total = round(total, 2)
+    subtotal = round(total, 2)
+    valor_frete = 0.0
+    modalidade_frete = dados_checkout.modalidade_frete
+    prazo_entrega_dias = dados_checkout.prazo_entrega_dias
+    if dados_checkout.cep and dados_checkout.frete_id:
+        try:
+            opcoes_frete = calcular_opcoes_frete(dados_checkout.cep, subtotal)
+        except FreteConfigurationError as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(error),
+            ) from error
+        opcao_frete = next(
+            (
+                opcao
+                for opcao in opcoes_frete
+                if opcao.id == dados_checkout.frete_id
+            ),
+            None,
+        )
+        if opcao_frete is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="A opção de frete informada não é válida.",
+            )
+        valor_frete = opcao_frete.valor
+        if modalidade_frete is None:
+            modalidade_frete = opcao_frete.nome
+        if prazo_entrega_dias is None:
+            prazo_entrega_dias = opcao_frete.prazo_dias
+        if (
+            "valor_frete" in dados_checkout.model_fields_set
+            and round(dados_checkout.valor_frete, 2) != valor_frete
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="O valor do frete mudou; recalcule as opções antes de pagar.",
+            )
+
+    total = round(subtotal + valor_frete, 2)
+    subtotal_informado = dados_checkout.subtotal
+    if (
+        subtotal_informado is not None
+        and round(subtotal_informado, 2) != subtotal
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O subtotal mudou; atualize o carrinho antes de pagar.",
+        )
+    total_informado = (
+        dados_checkout.valor_total
+        if dados_checkout.valor_total is not None
+        else dados_checkout.total
+        if dados_checkout.total is not None
+        else dados_checkout.amount
+    )
+    if total_informado is not None and round(total_informado, 2) != total:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O total mudou; atualize o carrinho antes de pagar.",
+        )
     if total <= 0:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="O valor do pedido deve ser maior que zero.",
         )
 
     pedido = Pedido(
         usuario_id=usuario.id,
         total=total,
+        valor_frete=valor_frete,
         metodo_pagamento=metodo_pagamento,
         status_pagamento="pending",
         endereco_entrega=dados_checkout.endereco_entrega,
+        modalidade_frete=modalidade_frete,
+        prazo_entrega_dias=prazo_entrega_dias,
     )
     db.add(pedido)
     db.flush()
@@ -156,9 +264,32 @@ def _registrar_falha_pagamento(pedido: Pedido, db: Session) -> None:
     db.commit()
 
 
+def _marcar_pedido_pago(pedido: Pedido) -> bool:
+    atualizado = False
+    if pedido.data_pagamento is None:
+        pedido.data_pagamento = datetime.now(timezone.utc)
+        pedido.status_entrega = "aguardando_envio"
+        atualizado = True
+    if (
+        pedido.data_limite_entrega is None
+        and pedido.data_pagamento is not None
+        and pedido.prazo_entrega_dias is not None
+        and pedido.prazo_entrega_dias > 0
+    ):
+        pedido.data_limite_entrega = pedido.data_pagamento + timedelta(
+            days=pedido.prazo_entrega_dias
+        )
+        atualizado = True
+    if pedido.status_entrega is None:
+        pedido.status_entrega = "aguardando_envio"
+        atualizado = True
+    return atualizado
+
+
 def _baixar_estoque(pedido: Pedido, db: Session) -> None:
     if pedido.estoque_baixado:
         return
+    produto_ids = {item.produto_id for item in pedido.itens}
     for item in pedido.itens:
         variacao = (
             db.query(VariacaoProduto)
@@ -168,11 +299,12 @@ def _baixar_estoque(pedido: Pedido, db: Session) -> None:
         )
         if variacao is not None:
             variacao.estoque = (variacao.estoque or 0) - item.quantidade
+    for produto_id in produto_ids:
+        if sincronizar_estoque_produto(db, produto_id) is None:
+            raise RuntimeError(
+                f"Produto {produto_id} não encontrado ao sincronizar estoque."
+            )
     pedido.estoque_baixado = True
-
-
-def _nome_pagador(usuario: Usuario) -> str:
-    return usuario.nome or "Cliente"
 
 
 def _formatar_data_hora_pedido(data_compra: Optional[datetime]) -> str:
@@ -184,6 +316,22 @@ def _formatar_data_hora_pedido(data_compra: Optional[datetime]) -> str:
     else:
         data_compra = data_compra.astimezone(fuso_brasilia)
     return data_compra.strftime("%d/%m/%Y às %H:%M")
+
+
+def _formatar_data_pagamento(data: Optional[datetime]) -> Optional[str]:
+    if data is None:
+        return None
+    data_utc = (
+        data.replace(tzinfo=timezone.utc)
+        if data.tzinfo is None
+        else data.astimezone(timezone.utc)
+    )
+    return _formatar_data_hora_pedido(data_utc)
+
+
+def _formatar_data_limite_entrega(data: Optional[datetime]) -> Optional[str]:
+    data_hora = _formatar_data_pagamento(data)
+    return data_hora.split(" às ", 1)[0] if data_hora else None
 
 
 def _preparar_notificacao_pedido(
@@ -236,7 +384,7 @@ def _preparar_notificacao_pedido(
                     float(item.preco_unitario) * int(item.quantidade),
                     2,
                 ),
-                imagem_url=(
+                imagem_url=normalizar_imagem_url(
                     str(imagens_por_produto[item.produto_id])
                     if imagens_por_produto.get(item.produto_id)
                     else None
@@ -251,6 +399,17 @@ def _preparar_notificacao_pedido(
             if pedido.mp_transaction_id or pedido.mp_payment_id
             else None
         ),
+        modalidade_frete=(pedido.modalidade_frete or "").strip() or None,
+        prazo_entrega_dias=(
+            int(pedido.prazo_entrega_dias)
+            if pedido.prazo_entrega_dias is not None
+            else None
+        ),
+        valor_frete=float(pedido.valor_frete or 0),
+        data_pagamento=_formatar_data_pagamento(pedido.data_pagamento),
+        data_limite_entrega=_formatar_data_limite_entrega(
+            pedido.data_limite_entrega
+        ),
     )
     pedido.notificacao_pagamento_enfileirada = True
     return dados
@@ -258,14 +417,15 @@ def _preparar_notificacao_pedido(
 
 @router.post(
     "/pix",
-    response_model=PagamentoResponse,
+    response_model=PagamentoPixResponse,
     status_code=status.HTTP_201_CREATED,
 )
 def pagar_com_pix(
     checkout: PagamentoPixCreate,
     db: Session = Depends(get_db),
     usuario: Usuario = Depends(get_current_user),
-) -> PagamentoResponse:
+) -> PagamentoPixResponse:
+    email, nome = _validar_pagador(usuario, checkout.nome)
     try:
         validar_configuracao_mp()
     except MercadoPagoConfigurationError as erro:
@@ -278,8 +438,8 @@ def pagar_com_pix(
         pagamento = criar_pagamento_pix(
             valor_total=pedido.total,
             descricao=f"WM Imports - Pedido {pedido.id}",
-            email=usuario.email,
-            nome=_nome_pagador(usuario),
+            email=email,
+            nome=nome,
             cpf=checkout.cpf,
             pedido_id=pedido.id,
         )
@@ -292,7 +452,7 @@ def pagar_com_pix(
     except MercadoPagoAPIError as erro:
         _registrar_falha_pagamento(pedido, db)
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=_status_erro_gateway(erro),
             detail=str(erro),
         ) from erro
 
@@ -319,22 +479,45 @@ def pagar_com_pix(
     pedido.status_pagamento = str(pagamento.get("status", "pending"))
     pedido.pix_qr_code = dados_transacao.get("qr_code")
     pedido.pix_qr_code_base64 = dados_transacao.get("qr_code_base64")
+    if pedido.status_pagamento in {"rejected", "failed"}:
+        detalhe = (
+            pagamento.get("status_detail")
+            or pagamento.get("message")
+            or "Pagamento PIX recusado pelo Mercado Pago."
+        )
+        _registrar_falha_pagamento(pedido, db)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(detalhe),
+        )
+    if not pedido.pix_qr_code or not pedido.pix_qr_code_base64:
+        _registrar_falha_pagamento(pedido, db)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="O Mercado Pago não retornou o código e a imagem do QR Code PIX.",
+        )
     if pedido.status_pagamento == "approved":
+        _marcar_pedido_pago(pedido)
         _baixar_estoque(pedido, db)
     db.commit()
-    return PagamentoResponse(
+    return PagamentoPixResponse(
         pedido_id=pedido.id,
         payment_id=pedido.mp_payment_id,
         status=pedido.status_pagamento,
         status_detail=pagamento.get("status_detail"),
         pix_qr_code=pedido.pix_qr_code,
         pix_qr_code_base64=pedido.pix_qr_code_base64,
+        qr_code=pedido.pix_qr_code,
+        pix_copia_cola=pedido.pix_qr_code,
+        qr_code_base64=pedido.pix_qr_code_base64,
+        valor_frete=pedido.valor_frete,
+        total=pedido.total,
     )
 
 
 @router.post(
     "/cartao",
-    response_model=PagamentoResponse,
+    response_model=PagamentoCartaoResponse,
     status_code=status.HTTP_201_CREATED,
 )
 def pagar_com_cartao(
@@ -342,7 +525,8 @@ def pagar_com_cartao(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     usuario: Usuario = Depends(get_current_user),
-) -> PagamentoResponse:
+) -> PagamentoCartaoResponse:
+    email, nome = _validar_pagador(usuario, checkout.nome)
     try:
         validar_configuracao_mp()
     except MercadoPagoConfigurationError as erro:
@@ -355,8 +539,8 @@ def pagar_com_cartao(
         pagamento = criar_pagamento_cartao(
             valor_total=pedido.total,
             descricao=f"WM Imports - Pedido {pedido.id}",
-            email=usuario.email,
-            nome=_nome_pagador(usuario),
+            email=email,
+            nome=nome,
             cpf=checkout.cpf,
             token=checkout.token,
             installments=checkout.installments,
@@ -372,7 +556,7 @@ def pagar_com_cartao(
     except MercadoPagoAPIError as erro:
         _registrar_falha_pagamento(pedido, db)
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=_status_erro_gateway(erro),
             detail=str(erro),
         ) from erro
 
@@ -408,19 +592,35 @@ def pagar_com_cartao(
     ):
         pedido.mp_transaction_id = str(pagamentos[0]["id"])
     status_mp = str(pagamento.get("status", "pending"))
+    if status_mp in {"rejected", "failed"}:
+        detalhe = (
+            pagamento.get("status_detail")
+            or pagamento.get("message")
+            or "Pagamento recusado pelo Mercado Pago."
+        )
+        pedido.mp_payment_id = str(payment_id)
+        _registrar_falha_pagamento(pedido, db)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(detalhe),
+        )
     if pedido.status_pagamento != "approved" or status_mp == "approved":
         pedido.status_pagamento = status_mp
     if pedido.status_pagamento == "approved":
+        _marcar_pedido_pago(pedido)
         _baixar_estoque(pedido, db)
     dados_email = _preparar_notificacao_pedido(pedido, db)
     db.commit()
     if dados_email is not None:
         background_tasks.add_task(enviar_notificacoes_pedido, dados_email)
-    return PagamentoResponse(
+    return PagamentoCartaoResponse(
         pedido_id=pedido.id,
         payment_id=pedido.mp_payment_id,
         status=pedido.status_pagamento,
+        mensagem=_mensagem_pagamento(pedido.status_pagamento),
         status_detail=pagamento.get("status_detail"),
+        valor_frete=pedido.valor_frete,
+        total=pedido.total,
     )
 
 
@@ -473,8 +673,10 @@ def obter_status_pagamento(
         )
 
     pedido.status_pagamento = str(status_pagamento)
-    if status_pagamento == "approved" and not pedido.estoque_baixado:
-        _baixar_estoque(pedido, db)
+    if pedido.status_pagamento == "approved":
+        _marcar_pedido_pago(pedido)
+        if not pedido.estoque_baixado:
+            _baixar_estoque(pedido, db)
     dados_email = _preparar_notificacao_pedido(pedido, db)
     db.commit()
     if dados_email is not None:
