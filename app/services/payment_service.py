@@ -314,7 +314,8 @@ def consultar_order(
         order = None
     if resposta.status_code != 200 or not isinstance(order, dict):
         raise MercadoPagoAPIError(
-            _mensagem_erro_provedor(resposta.status_code, order)
+            _mensagem_erro_provedor(resposta.status_code, order),
+            status_code=resposta.status_code,
         )
     return order
 
@@ -344,6 +345,7 @@ def consultar_pagamento_legado(
         pagamento = None
     if resposta.status_code != 200 or not isinstance(pagamento, dict):
         raise MercadoPagoAPIError(
-            _mensagem_erro_provedor(resposta.status_code, pagamento)
+            _mensagem_erro_provedor(resposta.status_code, pagamento),
+            status_code=resposta.status_code,
         )
     return pagamento

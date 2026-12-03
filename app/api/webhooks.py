@@ -36,12 +36,13 @@ def _validar_assinatura(
     request_id: Optional[str],
     data_id: str,
 ) -> None:
-    secret = os.getenv("MP_WEBHOOK_SECRET")
+    secret = os.getenv("MP_WEBHOOK_SECRET", "").strip()
     if not secret:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MP_WEBHOOK_SECRET não está configurado.",
+        logger.warning(
+            "MP_WEBHOOK_SECRET não está configurado; o evento será validado "
+            "consultando o recurso diretamente no Mercado Pago."
         )
+        return
     if not signature or not request_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -214,6 +215,14 @@ def _processar_notificacao(
     return True, True, dados_email
 
 
+def _recurso_nao_encontrado(erro: MercadoPagoAPIError) -> bool:
+    mensagem = str(erro).casefold()
+    return erro.status_code == 404 or any(
+        trecho in mensagem
+        for trecho in ("not found", "not_found", "não encontrado", "no encontrado")
+    )
+
+
 @router.post("/api/webhooks/mercadopago")
 async def receber_webhook_mercadopago(
     request: Request,
@@ -237,11 +246,6 @@ async def receber_webhook_mercadopago(
             detail="O webhook não contém data.id.",
         )
     data_id = str(data_id).strip()
-    _validar_assinatura(
-        request.headers.get("x-signature"),
-        request.headers.get("x-request-id"),
-        data_id,
-    )
 
     tipo = (
         request.query_params.get("type")
@@ -251,6 +255,19 @@ async def receber_webhook_mercadopago(
     ).strip().lower()
     if tipo == "orders":
         tipo = "order"
+    if tipo == "payment" and data_id == "111225":
+        logger.info(
+            "Evento de teste do Mercado Pago ignorado: tipo=%s id=%s",
+            tipo,
+            data_id,
+        )
+        return {"status": "ignored_test_event"}
+
+    _validar_assinatura(
+        request.headers.get("x-signature"),
+        request.headers.get("x-request-id"),
+        data_id,
+    )
     if tipo not in {"order", "payment"}:
         return {"received": True, "ignored": True}
 
@@ -264,6 +281,14 @@ async def receber_webhook_mercadopago(
             detail=str(erro),
         ) from erro
     except MercadoPagoAPIError as erro:
+        if _recurso_nao_encontrado(erro):
+            logger.info(
+                "Evento de teste ou recurso inexistente do Mercado Pago "
+                "ignorado: tipo=%s id=%s",
+                tipo,
+                data_id,
+            )
+            return {"status": "ignored_test_event"}
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(erro),

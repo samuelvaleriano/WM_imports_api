@@ -23,6 +23,7 @@ from app.db.models import (
     VariacaoProduto,
 )
 from app.schemas.pagamento import PagamentoPixCreate
+from app.services.payment_service import MercadoPagoAPIError
 
 
 class _ResendResponse:
@@ -141,15 +142,55 @@ class MercadoPagoWebhookTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 401)
 
-    def test_missing_secret_fails_closed(self):
+    def test_missing_secret_logs_warning_and_processes_provider_resource(self):
         with patch.dict("os.environ", {}, clear=True):
-            response = self.client.post(
-                "/api/webhooks/mercadopago?type=order&data.id=ORD1",
-                json={"data": {"id": "ORD1"}},
-                headers=self._signed_headers("ORD1"),
-            )
+            with patch(
+                "app.api.webhooks.consultar_order",
+                return_value={
+                    "external_reference": str(self.pedido.id),
+                    "status": "pending",
+                },
+            ) as get_order:
+                response = self.client.post(
+                    "/api/webhooks/mercadopago?type=order&data.id=ORD1",
+                    json={"data": {"id": "ORD1"}},
+                )
 
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["matched"], True)
+        self.assertEqual(response.json()["updated"], False)
+        get_order.assert_called_once_with("ORD1")
+
+    def test_simulated_payment_tester_event_returns_ok_without_provider_call(self):
+        with patch.dict("os.environ", {}, clear=True):
+            with patch(
+                "app.api.webhooks.consultar_pagamento_legado"
+            ) as get_payment:
+                response = self.client.post(
+                    "/api/webhooks/mercadopago?data.id=111225&type=payment"
+                )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ignored_test_event"})
+        get_payment.assert_not_called()
+
+    def test_unknown_payment_404_is_ignored(self):
+        payment_id = "987654321"
+        with patch.dict("os.environ", {"MP_WEBHOOK_SECRET": ""}, clear=True):
+            with patch(
+                "app.api.webhooks.consultar_pagamento_legado",
+                side_effect=MercadoPagoAPIError(
+                    "Mercado Pago respondeu HTTP 404. not found",
+                    status_code=404,
+                ),
+            ):
+                response = self.client.post(
+                    f"/api/webhooks/mercadopago?type=payment&data.id={payment_id}",
+                    json={"type": "payment", "data": {"id": payment_id}},
+                )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ignored_test_event"})
 
     def test_order_notification_approves_order_and_decrements_stock_once(self):
         order_id = "ORDABC123"
