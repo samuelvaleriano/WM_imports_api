@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
@@ -166,10 +166,25 @@ class UserProfileTests(unittest.TestCase):
                 "app.api.v1.usuarios.AVATAR_UPLOAD_DIR",
                 Path(pasta),
             ):
-                response = self.client.post(
-                    "/api/v1/usuarios/me/avatar",
-                    files={"file": ("avatar.webp", b"avatar-bytes", "image/webp")},
-                )
+                with patch.dict(
+                    os.environ,
+                    {
+                        "SUPABASE_URL": "",
+                        "SUPABASE_SERVICE_ROLE_KEY": "",
+                        "PUBLIC_BASE_URL": "",
+                        "FRONTEND_URL": "",
+                    },
+                ):
+                    response = self.client.post(
+                        "/api/v1/usuarios/me/avatar",
+                        files={
+                            "file": (
+                                "avatar.webp",
+                                b"avatar-bytes",
+                                "image/webp",
+                            )
+                        },
+                    )
 
             self.assertEqual(response.status_code, 200)
             avatar_url = response.json()["avatar_url"]
@@ -190,6 +205,48 @@ class UserProfileTests(unittest.TestCase):
             )
             self.assertEqual(login.status_code, 200)
             self.assertEqual(login.json()["user"]["avatar_url"], avatar_url)
+
+    def test_avatar_upload_uses_configured_supabase_storage(self):
+        response_mock = Mock()
+        response_mock.raise_for_status = Mock()
+        client_mock = AsyncMock()
+        client_mock.__aenter__.return_value = client_mock
+        client_mock.put = AsyncMock(return_value=response_mock)
+
+        with patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "https://storage.example.com/",
+                "SUPABASE_SERVICE_ROLE_KEY": "test-service-key",
+                "SUPABASE_STORAGE_BUCKET": "",
+            },
+        ):
+            with patch(
+                "app.api.v1.usuarios.httpx.AsyncClient",
+                return_value=client_mock,
+            ):
+                response = self.client.post(
+                    "/api/v1/usuarios/me/avatar",
+                    files={"file": ("avatar.png", b"avatar-bytes", "image/png")},
+                )
+
+        self.assertEqual(response.status_code, 200)
+        avatar_url = response.json()["avatar_url"]
+        self.assertRegex(
+            avatar_url,
+            r"^https://storage\.example\.com/storage/v1/object/public/"
+            r"uploads/avatars/[0-9a-f]{32}\.png$",
+        )
+        client_mock.put.assert_awaited_once()
+        self.assertEqual(
+            client_mock.put.call_args.args[0],
+            avatar_url.replace("/public/", "/"),
+        )
+        self.session.expire_all()
+        self.assertEqual(
+            self.session.get(Usuario, self.customer_id).avatar_url,
+            avatar_url,
+        )
 
     def test_password_change_checks_current_password_and_updates_hash(self):
         incorreta = self.client.post(

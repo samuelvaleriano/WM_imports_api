@@ -100,7 +100,10 @@ def normalizar_imagem_url(imagem_url: Optional[str]) -> Optional[str]:
     if url.scheme or url.netloc:
         return None
 
-    base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    base = (
+        os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        or os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    )
     if not base:
         return None
     try:

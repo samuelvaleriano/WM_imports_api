@@ -107,6 +107,19 @@ class EmailServiceTemplateTests(unittest.TestCase):
             conteudo,
         )
 
+    def test_customer_email_uses_frontend_url_as_image_base_fallback(self):
+        with patch.dict(
+            "os.environ",
+            {"FRONTEND_URL": "https://store.example.com/"},
+            clear=True,
+        ):
+            conteudo = self._html("/uploads/camisa.png")
+
+        self.assertIn(
+            '<img src="https://store.example.com/uploads/camisa.png"',
+            conteudo,
+        )
+
     def _dados_nova_venda(self, imagem_url):
         return DadosPedidoEmail(
             pedido_id=42,

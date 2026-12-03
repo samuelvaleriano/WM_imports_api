@@ -109,6 +109,23 @@ Passo a Passo
         °   Swagger UI: http://127.0.0.1:8000/docs
         °   ReDoc: http://127.0.0.1:8000/redoc
 
+### Deploy no Render e frontend na Vercel
+
+O arquivo `render.yaml` configura o serviço web, os comandos de instalação e
+inicialização e o healthcheck em `GET /health`. Configure no Render
+`DATABASE_URL`, `SECRET_KEY`, `FRONTEND_URL`, `PUBLIC_BASE_URL`,
+`RESEND_API_KEY`, `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY`. `CORS_ORIGINS`
+é opcional e aceita origens separadas por vírgula; subdomínios `vercel.app` e
+localhost de desenvolvimento já são aceitos.
+
+Fotos de perfil vão para Supabase Storage quando URL e chave de serviço estão
+configuradas. `SUPABASE_STORAGE_BUCKET` é opcional e usa `uploads` como padrão.
+Sem credenciais do Supabase, a API salva localmente em `/uploads/`, o que serve
+para desenvolvimento mas não persiste após reinicializações do Render.
+`PUBLIC_BASE_URL` deve ser a URL pública do backend e é usada para URLs públicas
+de imagens; `FRONTEND_URL` é a URL do frontend e recebe links de redefinição de
+senha.
+
 ### Perfil do cliente e histórico de pedidos
 
 As rotas abaixo exigem `Authorization: Bearer <access_token>`. Login e

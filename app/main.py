@@ -14,7 +14,9 @@ from app.api.v1.pedidos import router as pedidos_router
 from app.api.v1.produtos import router as produtos_router
 from app.api.v1.pagamentos import router as pagamentos_router
 from app.api.v1.usuarios import router as usuarios_router
+from app.api.health import router as health_router
 from app.api.webhooks import router as webhooks_router
+from app.core.config import CORS_ORIGIN_REGEX, get_cors_origins
 from app.core.uploads import UPLOADS_DIR
 from seed import criar_admin_padrao, sincronizar_catalogo
 
@@ -178,16 +180,10 @@ app.mount(
     name="uploads",
 )
 
-origins = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174",
-]
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_cors_origins(),
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -203,6 +199,7 @@ app.include_router(produtos_router, prefix="/api/v1")
 app.include_router(usuarios_router, prefix="/api/v1")
 app.include_router(pagamentos_router, prefix="/api/v1")
 app.include_router(webhooks_router)
+app.include_router(health_router)
 
 @app.get("/")
 def read_root():

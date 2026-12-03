@@ -1,5 +1,8 @@
+import os
 from uuid import uuid4
+from urllib.parse import quote
 
+import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
@@ -60,10 +63,58 @@ async def atualizar_avatar(
         )
 
     nome_arquivo = f"{uuid4().hex}{extensao}"
-    AVATAR_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    caminho_arquivo = AVATAR_UPLOAD_DIR / nome_arquivo
-    caminho_arquivo.write_bytes(conteudo)
-    avatar_url = f"/uploads/avatars/{nome_arquivo}"
+    supabase_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    bucket = (
+        os.getenv("SUPABASE_STORAGE_BUCKET", "uploads").strip() or "uploads"
+    )
+    if supabase_url and service_key:
+        object_name = f"avatars/{nome_arquivo}"
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                resposta = await client.put(
+                    (
+                        f"{supabase_url}/storage/v1/object/"
+                        f"{quote(bucket, safe='')}/{object_name}"
+                    ),
+                    content=conteudo,
+                    headers={
+                        "Authorization": f"Bearer {service_key}",
+                        "apikey": service_key,
+                        "Content-Type": file.content_type or "",
+                        "x-upsert": "false",
+                    },
+                )
+                resposta.raise_for_status()
+        except httpx.HTTPError as erro:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Não foi possível enviar a foto para o Supabase Storage.",
+            ) from erro
+        avatar_url = (
+            f"{supabase_url}/storage/v1/object/public/"
+            f"{quote(bucket, safe='')}/{object_name}"
+        )
+    else:
+        try:
+            AVATAR_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            caminho_arquivo = AVATAR_UPLOAD_DIR / nome_arquivo
+            caminho_arquivo.write_bytes(conteudo)
+        except OSError as erro:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Não foi possível salvar a foto de perfil.",
+            ) from erro
+        public_base_url = (
+            os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+            or os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+        )
+        caminho_publico = f"/uploads/avatars/{nome_arquivo}"
+        avatar_url = (
+            f"{public_base_url}{caminho_publico}"
+            if public_base_url
+            else caminho_publico
+        )
 
     current_user.avatar_url = avatar_url
     db.commit()
