@@ -1,3 +1,4 @@
+import logging
 import os
 from uuid import uuid4
 from urllib.parse import quote
@@ -6,6 +7,7 @@ import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
+from app.core.config import get_supabase_storage_settings
 from app.core.security import get_current_user, hash_password, verify_password
 from app.core.uploads import AVATAR_UPLOAD_DIR
 from app.db.database import get_db
@@ -13,6 +15,7 @@ from app.db.models import Usuario
 from app.schemas.usuario import AlterarSenhaRequest, UsuarioPerfilUpdate, UsuarioResponse
 
 router = APIRouter(prefix="/usuarios", tags=["Usuários"])
+logger = logging.getLogger(__name__)
 
 MAX_AVATAR_SIZE = 5 * 1024 * 1024
 ALLOWED_AVATAR_TYPES = {
@@ -62,17 +65,16 @@ async def atualizar_avatar(
             detail="A imagem não pode ultrapassar 5 MB.",
         )
 
-    nome_arquivo = f"{uuid4().hex}{extensao}"
-    supabase_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
-    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    bucket = (
-        os.getenv("SUPABASE_STORAGE_BUCKET", "uploads").strip() or "uploads"
-    )
+    nome_arquivo = f"{current_user.id}_{uuid4().hex}{extensao}"
+    storage = get_supabase_storage_settings()
+    supabase_url = (storage.SUPABASE_URL or "").rstrip("/")
+    service_key = storage.SUPABASE_SERVICE_ROLE_KEY or ""
+    bucket = storage.SUPABASE_STORAGE_BUCKET
     if supabase_url and service_key:
         object_name = f"avatars/{nome_arquivo}"
         try:
             async with httpx.AsyncClient(timeout=30) as client:
-                resposta = await client.put(
+                resposta = await client.post(
                     (
                         f"{supabase_url}/storage/v1/object/"
                         f"{quote(bucket, safe='')}/{object_name}"
@@ -82,14 +84,23 @@ async def atualizar_avatar(
                         "Authorization": f"Bearer {service_key}",
                         "apikey": service_key,
                         "Content-Type": file.content_type or "",
-                        "x-upsert": "false",
+                        "x-upsert": "true",
                     },
                 )
                 resposta.raise_for_status()
         except httpx.HTTPError as erro:
+            detalhe = (
+                erro.response.text
+                if isinstance(erro, httpx.HTTPStatusError)
+                else str(erro)
+            )
+            logger.error(
+                "Falha no upload de avatar ao Supabase Storage: %s",
+                detalhe,
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Não foi possível enviar a foto para o Supabase Storage.",
+                detail="Falha ao salvar imagem no storage.",
             ) from erro
         avatar_url = (
             f"{supabase_url}/storage/v1/object/public/"

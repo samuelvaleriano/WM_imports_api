@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -223,7 +224,7 @@ class UserProfileTests(unittest.TestCase):
             avatar_url = response.json()["avatar_url"]
             self.assertRegex(
                 avatar_url,
-                r"^/uploads/avatars/[0-9a-f]{32}\.webp$",
+                rf"^/uploads/avatars/{self.customer_id}_[0-9a-f]{{32}}\.webp$",
             )
             arquivo = Path(pasta) / Path(avatar_url).name
             self.assertEqual(arquivo.read_bytes(), b"avatar-bytes")
@@ -244,7 +245,7 @@ class UserProfileTests(unittest.TestCase):
         response_mock.raise_for_status = Mock()
         client_mock = AsyncMock()
         client_mock.__aenter__.return_value = client_mock
-        client_mock.put = AsyncMock(return_value=response_mock)
+        client_mock.post = AsyncMock(return_value=response_mock)
 
         with patch.dict(
             os.environ,
@@ -268,12 +269,20 @@ class UserProfileTests(unittest.TestCase):
         self.assertRegex(
             avatar_url,
             r"^https://storage\.example\.com/storage/v1/object/public/"
-            r"uploads/avatars/[0-9a-f]{32}\.png$",
+            rf"uploads/avatars/{self.customer_id}_[0-9a-f]{{32}}\.png$",
         )
-        client_mock.put.assert_awaited_once()
+        client_mock.post.assert_awaited_once()
         self.assertEqual(
-            client_mock.put.call_args.args[0],
+            client_mock.post.call_args.args[0],
             avatar_url.replace("/public/", "/"),
+        )
+        self.assertEqual(
+            client_mock.post.call_args.kwargs["headers"]["x-upsert"],
+            "true",
+        )
+        self.assertEqual(
+            client_mock.post.call_args.kwargs["content"],
+            b"avatar-bytes",
         )
         self.session.expire_all()
         self.assertEqual(
@@ -281,6 +290,46 @@ class UserProfileTests(unittest.TestCase):
             avatar_url,
         )
 
+    def test_avatar_upload_reports_supabase_http_failure(self):
+        response_mock = Mock(text="storage denied")
+        response_mock.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "request failed",
+            request=httpx.Request("POST", "https://storage.example.com/upload"),
+            response=httpx.Response(
+                500,
+                request=httpx.Request(
+                    "POST",
+                    "https://storage.example.com/upload",
+                ),
+                text="storage denied",
+            ),
+        )
+        client_mock = AsyncMock()
+        client_mock.__aenter__.return_value = client_mock
+        client_mock.post = AsyncMock(return_value=response_mock)
+
+        with patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "https://storage.example.com",
+                "SUPABASE_SERVICE_ROLE_KEY": "test-service-key",
+                "SUPABASE_STORAGE_BUCKET": "avatars",
+            },
+        ):
+            with patch(
+                "app.api.v1.usuarios.httpx.AsyncClient",
+                return_value=client_mock,
+            ):
+                response = self.client.post(
+                    "/api/v1/usuarios/me/avatar",
+                    files={"file": ("avatar.png", b"avatar-bytes", "image/png")},
+                )
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(
+            response.json()["detail"],
+            "Falha ao salvar imagem no storage.",
+        )
     def test_password_change_checks_current_password_and_updates_hash(self):
         incorreta = self.client.post(
             "/api/v1/usuarios/me/alterar-senha",
