@@ -11,6 +11,7 @@ class FreteConfigurationError(Exception):
 def calcular_opcoes_frete(cep: str, subtotal: float = 0) -> List[OpcaoFrete]:
     cep_normalizado = normalizar_cep(cep)
     faixa = int(cep_normalizado[:2])
+    subtotal = round(subtotal, 2)
 
     if faixa <= 19:
         pac_valor, pac_prazo, sedex_valor, sedex_prazo = 18.90, 7, 29.90, 2
@@ -35,7 +36,7 @@ def calcular_opcoes_frete(cep: str, subtotal: float = 0) -> List[OpcaoFrete]:
             raise FreteConfigurationError(
                 "FRETE_GRATIS_MINIMO não pode ser negativo."
             )
-        if subtotal >= limite:
+        if subtotal >= round(limite, 2):
             pac_valor = 0
             sedex_valor = 0
 

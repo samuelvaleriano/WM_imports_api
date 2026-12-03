@@ -4,6 +4,7 @@ Plaintext
 .env
 __pycache__/
 *.pyc
+uploads/
 
 # Arquivos de variáveis de ambiente
 .env

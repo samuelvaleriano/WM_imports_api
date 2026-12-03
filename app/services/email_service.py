@@ -16,6 +16,10 @@ _DEFAULT_EMAIL_FROM = "WM Imports <onboarding@resend.dev>"
 _REQUEST_TIMEOUT = 5.0
 
 
+class EmailDeliveryError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class ItemEmail:
     nome: str
@@ -96,7 +100,10 @@ def normalizar_imagem_url(imagem_url: Optional[str]) -> Optional[str]:
     if url.scheme or url.netloc:
         return None
 
-    base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    base = (
+        os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        or os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    )
     if not base:
         return None
     try:
@@ -536,6 +543,52 @@ async def _enviar_email(
             destinatario,
             exc_info=True,
         )
+
+
+async def enviar_email_recuperacao_senha(
+    destinatario: str,
+    link_redefinicao: str,
+) -> None:
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    if not api_key:
+        raise EmailDeliveryError("RESEND_API_KEY não configurada.")
+
+    email_from = os.getenv("EMAIL_FROM", _DEFAULT_EMAIL_FROM).strip()
+    if not email_from:
+        email_from = _DEFAULT_EMAIL_FROM
+    link = _escapar(link_redefinicao)
+    conteudo = _layout_email(
+        '<h1 style="color:#FFFFFF;">Redefinição de senha</h1>'
+        '<p style="color:#D1D5DB;line-height:1.7;">'
+        "Recebemos uma solicitação para redefinir a senha da sua conta. "
+        "Use o link abaixo em até 15 minutos:</p>"
+        f'<p><a href="{link}" style="color:#10B981;">Redefinir senha</a></p>'
+        '<p style="color:#9CA3AF;">Se você não solicitou essa alteração, '
+        "ignore este e-mail.</p>"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
+            resposta = await client.post(
+                _RESEND_URL,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "from": email_from,
+                    "to": [destinatario],
+                    "subject": "Redefinição de senha - WM Imports",
+                    "html": conteudo,
+                },
+            )
+            resposta.raise_for_status()
+    except httpx.HTTPError as erro:
+        logger.error(
+            "Não foi possível enviar e-mail de recuperação para %s.",
+            destinatario,
+            exc_info=True,
+        )
+        raise EmailDeliveryError(
+            "Falha ao enviar o e-mail de recuperação."
+        ) from erro
 
 
 async def enviar_notificacoes_pedido(dados: DadosPedidoEmail) -> None:

@@ -45,6 +45,10 @@ from app.services.email_service import (
     enviar_notificacoes_cancelamento,
 )
 from app.services.inventory_service import sincronizar_estoque_produto
+from app.services.order_serialization import (
+    serializar_itens_pedidos,
+    status_financeiro_publico,
+)
 
 router = APIRouter(
     prefix="/admin",
@@ -69,14 +73,6 @@ MESES_ABREVIADOS = (
 )
 
 
-def _status_financeiro_publico(status_pagamento: str) -> str:
-    if status_pagamento == "approved":
-        return "pago"
-    if status_pagamento in {"pending", "in_process", "created"}:
-        return "pendente"
-    return "cancelado"
-
-
 def _limite_mes(ano: int, mes: int) -> tuple[datetime, datetime]:
     inicio = datetime(ano, mes, 1, tzinfo=timezone.utc)
     if mes == 12:
@@ -91,17 +87,11 @@ def _serializar_pedidos(
     db: Session,
 ) -> list[dict]:
     usuario_ids = {pedido.usuario_id for pedido in pedidos}
-    produto_ids = {
-        item.produto_id for pedido in pedidos for item in pedido.itens
-    }
     usuarios = {
         usuario.id: usuario
         for usuario in db.query(Usuario).filter(Usuario.id.in_(usuario_ids)).all()
     }
-    produtos = {
-        produto.id: produto
-        for produto in db.query(Produto).filter(Produto.id.in_(produto_ids)).all()
-    }
+    itens_por_pedido = serializar_itens_pedidos(pedidos, db)
 
     resultado = []
     for pedido in pedidos:
@@ -109,7 +99,7 @@ def _serializar_pedidos(
         resultado.append(
             {
                 "id": pedido.id,
-                "status": _status_financeiro_publico(pedido.status_pagamento),
+                "status": status_financeiro_publico(pedido.status_pagamento),
                 "status_entrega": pedido.status_entrega,
                 "total": pedido.total,
                 "valor_frete": pedido.valor_frete,
@@ -125,22 +115,7 @@ def _serializar_pedidos(
                 "data_cancelamento": pedido.data_cancelamento,
                 "email_cancelamento_enviado": pedido.email_cancelamento_enviado,
                 "cliente": {"nome": cliente.nome, "email": cliente.email},
-                "itens": [
-                    {
-                        "produto_id": item.produto_id,
-                        "nome": item.produto_nome,
-                        "tamanho": item.tamanho,
-                        "quantidade": item.quantidade,
-                        "preco_unitario": item.preco_unitario,
-                        "imagem_url": (
-                            produtos[item.produto_id].imagem_url
-                            or produtos[item.produto_id].imagem_capa
-                            if item.produto_id in produtos
-                            else None
-                        ),
-                    }
-                    for item in pedido.itens
-                ],
+                "itens": itens_por_pedido[pedido.id],
             }
         )
     return resultado
@@ -616,7 +591,7 @@ def cancelar_pedido(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Pedido não encontrado.",
         )
-    if _status_financeiro_publico(pedido.status_pagamento) == "cancelado":
+    if status_financeiro_publico(pedido.status_pagamento) == "cancelado":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Pedido já está cancelado",

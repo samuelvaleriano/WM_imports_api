@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import inspect, text
 
 from app.db.database import engine, Base, SessionLocal
@@ -9,9 +10,14 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.admin import router as admin_router
 from app.api.v1.cep import router as cep_router
 from app.api.v1.frete import router as frete_router
+from app.api.v1.pedidos import router as pedidos_router
 from app.api.v1.produtos import router as produtos_router
 from app.api.v1.pagamentos import router as pagamentos_router
+from app.api.v1.usuarios import router as usuarios_router
+from app.api.health import router as health_router
 from app.api.webhooks import router as webhooks_router
+from app.core.config import CORS_ORIGIN_REGEX, get_cors_origins
+from app.core.uploads import UPLOADS_DIR
 from seed import criar_admin_padrao, sincronizar_catalogo
 
 Base.metadata.create_all(bind=engine)
@@ -21,6 +27,11 @@ if "usuarios" in inspect(engine).get_table_names():
         with engine.begin() as connection:
             connection.execute(
                 text("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'cliente'")
+            )
+    if "avatar_url" not in colunas_usuario:
+        with engine.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS avatar_url TEXT")
             )
 if "produtos" in inspect(engine).get_table_names():
     colunas_produto = {coluna["name"] for coluna in inspect(engine).get_columns("produtos")}
@@ -162,17 +173,17 @@ criar_admin_padrao()
 sincronizar_catalogo()
 
 app = FastAPI(title="WM_Imports API")
-
-origins = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174",
-]
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount(
+    "/uploads",
+    StaticFiles(directory=str(UPLOADS_DIR)),
+    name="uploads",
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_cors_origins(),
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -183,9 +194,12 @@ app.include_router(admin_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api")
 app.include_router(cep_router, prefix="/api/v1")
 app.include_router(frete_router, prefix="/api/v1")
+app.include_router(pedidos_router, prefix="/api/v1")
 app.include_router(produtos_router, prefix="/api/v1")
+app.include_router(usuarios_router, prefix="/api/v1")
 app.include_router(pagamentos_router, prefix="/api/v1")
 app.include_router(webhooks_router)
+app.include_router(health_router)
 
 @app.get("/")
 def read_root():
