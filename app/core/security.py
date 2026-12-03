@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from jose import jwt, JWTError
@@ -8,9 +9,17 @@ from sqlalchemy.orm import Session
 from app.db.database import get_db
 from app.db.models import Usuario
 
-SECRET_KEY = "sua_chave_secreta_super_segura_wm_imports"
+SECRET_KEY = os.getenv(
+    "SECRET_KEY",
+    "sua_chave_secreta_super_segura_wm_imports",
+)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
+
+
+def get_password_reset_secret() -> str:
+    return os.getenv("PASSWORD_RESET_SECRET", "").strip() or SECRET_KEY
+
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security_scheme = HTTPBearer()
@@ -50,7 +59,7 @@ def get_current_user(
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         email: str = payload.get("sub")
-        if email is None:
+        if email is None or payload.get("purpose") == "password_reset":
             raise credentials_exception
     except JWTError:
         raise credentials_exception

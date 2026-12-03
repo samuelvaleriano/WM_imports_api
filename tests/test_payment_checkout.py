@@ -14,6 +14,7 @@ from app.api.v1.pagamentos import (
     pagar_com_cartao,
     pagar_com_pix,
 )
+from app.api.v1.frete import calcular_frete
 from app.db.database import Base
 from app.db.models import (
     Pedido,
@@ -23,6 +24,7 @@ from app.db.models import (
     VariacaoProduto,
 )
 from app.schemas.pagamento import PagamentoCartaoCreate, PagamentoPixCreate
+from app.schemas.frete import CalcularFreteRequest
 from app.services.payment_service import MercadoPagoAPIError
 
 
@@ -264,6 +266,104 @@ class PaymentCheckoutTests(unittest.TestCase):
         )
         self.assertEqual(criar_cartao.call_args.kwargs["valor_total"], 38.9)
         self.assertEqual(criar_cartao.call_args.kwargs["nome"], "Ana Silva")
+
+    def test_free_shipping_quote_allows_pix_and_card_checkout(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=100.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        variacao = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=4,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, variacao])
+        self.session.commit()
+
+        with patch.dict(os.environ, {"FRETE_GRATIS_MINIMO": "100"}):
+            cotacao = calcular_frete(
+                CalcularFreteRequest(
+                    cep="01001-000",
+                    subtotal=99.999999,
+                )
+            )
+            opcao_frete = cotacao.opcoes[0]
+            self.assertEqual(opcao_frete.valor, 0.0)
+
+            for metodo in ("pix", "cartao"):
+                with self.subTest(metodo=metodo):
+                    dados_checkout = {
+                        "itens": [
+                            {"variacao_id": variacao.id, "quantidade": 1}
+                        ],
+                        "cpf": "52998224725",
+                        "subtotal": 100.0,
+                        "valor_total": 100.0,
+                        "cep": cotacao.cep,
+                        "frete_id": opcao_frete.id,
+                        "valor_frete": opcao_frete.valor,
+                        "modalidade_frete": "  ECONÔMICO   (pac) ",
+                    }
+                    with patch("app.api.v1.pagamentos.validar_configuracao_mp"):
+                        if metodo == "pix":
+                            checkout = PagamentoPixCreate(**dados_checkout)
+                            with patch(
+                                "app.api.v1.pagamentos.criar_pagamento_pix",
+                                return_value={
+                                    "id": "ORDER-PIX-FREE",
+                                    "status": "pending",
+                                    "point_of_interaction": {
+                                        "transaction_data": {
+                                            "qr_code": "pix-copy-paste",
+                                            "qr_code_base64": "encoded-qr",
+                                        }
+                                    },
+                                },
+                            ):
+                                resposta = pagar_com_pix(
+                                    checkout,
+                                    self.session,
+                                    usuario,
+                                )
+                        else:
+                            checkout = PagamentoCartaoCreate(
+                                **dados_checkout,
+                                token="token-seguro",
+                                installments=1,
+                                payment_method_id="visa",
+                            )
+                            with patch(
+                                "app.api.v1.pagamentos.criar_pagamento_cartao",
+                                return_value={
+                                    "id": "ORDER-CARD-FREE",
+                                    "status": "pending",
+                                },
+                            ):
+                                resposta = pagar_com_cartao(
+                                    checkout,
+                                    BackgroundTasks(),
+                                    self.session,
+                                    usuario,
+                                )
+
+                    self.assertEqual(resposta.valor_frete, 0.0)
+                    self.assertEqual(resposta.total, 100.0)
+                    pedido = self.session.query(Pedido).filter_by(
+                        mp_payment_id=(
+                            "ORDER-PIX-FREE"
+                            if metodo == "pix"
+                            else "ORDER-CARD-FREE"
+                        )
+                    ).one()
+                    self.assertEqual(pedido.modalidade_frete, opcao_frete.nome)
 
     def test_card_decline_returns_gateway_detail_and_saves_failed_order(self):
         usuario = Usuario(

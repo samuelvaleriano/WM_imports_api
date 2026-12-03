@@ -109,6 +109,49 @@ Passo a Passo
         °   Swagger UI: http://127.0.0.1:8000/docs
         °   ReDoc: http://127.0.0.1:8000/redoc
 
+### Deploy no Render e frontend na Vercel
+
+O arquivo `render.yaml` configura o serviço web, os comandos de instalação e
+inicialização e o healthcheck em `GET /health`. Configure no Render
+`DATABASE_URL`, `SECRET_KEY`, `FRONTEND_URL`, `PUBLIC_BASE_URL`,
+`RESEND_API_KEY`, `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY`. `CORS_ORIGINS`
+é opcional e aceita origens separadas por vírgula; subdomínios `vercel.app` e
+localhost de desenvolvimento já são aceitos.
+
+Fotos de perfil vão para Supabase Storage quando URL e chave de serviço estão
+configuradas. `SUPABASE_STORAGE_BUCKET` é opcional e usa `uploads` como padrão.
+Sem credenciais do Supabase, a API salva localmente em `/uploads/`, o que serve
+para desenvolvimento mas não persiste após reinicializações do Render.
+`PUBLIC_BASE_URL` deve ser a URL pública do backend e é usada para URLs públicas
+de imagens; `FRONTEND_URL` é a URL do frontend e recebe links de redefinição de
+senha.
+
+### Perfil do cliente e histórico de pedidos
+
+As rotas abaixo exigem `Authorization: Bearer <access_token>`. Login e
+`GET /api/v1/auth/me` (também disponível em `/api/v1/usuarios/me`) retornam
+`id`, `nome`, `email`, `role`, `perfil` e `avatar_url`.
+
+```text
+PATCH /api/v1/usuarios/me
+POST  /api/v1/usuarios/me/avatar
+POST  /api/v1/usuarios/me/alterar-senha
+GET   /api/v1/pedidos/meus
+```
+
+O upload do perfil recebe o campo multipart `file`, aceita JPEG, PNG ou WEBP
+com até 5 MB e publica o arquivo em `/uploads/avatars/`. O histórico contém os
+pedidos do usuário autenticado e contadores por estado do pedido e da entrega.
+
+A recuperação usa `POST /api/v1/auth/recuperar-senha` com `{"email": "..."}`;
+o link enviado expira em 15 minutos e o formulário frontend deve enviar
+`{"token": "...", "nova_senha": "..."}` para
+`POST /api/v1/auth/reset-password`. Configure `RESEND_API_KEY` e
+`FRONTEND_URL` para habilitar o envio; sem `FRONTEND_URL`, é usada
+`PUBLIC_BASE_URL` ou `http://localhost:5173`. A assinatura usa
+`PASSWORD_RESET_SECRET` quando definida e, caso contrário, `SECRET_KEY`
+(também usada para os tokens JWT de acesso).
+
 ### Pagamentos com Mercado Pago
 
 Instale as dependências com `pip install -r requirements.txt` e configure
