@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/pagamentos", tags=["Pagamentos"])
 
 
+def _normalizar_modalidade_frete(valor: str) -> str:
+    return " ".join(valor.split()).casefold()
+
+
 def _validar_pagador(
     usuario: Usuario,
     nome_checkout: Optional[str] = None,
@@ -190,13 +194,25 @@ def _criar_pedido(
                 detail="A opção de frete informada não é válida.",
             )
         valor_frete = opcao_frete.valor
-        if modalidade_frete is None:
+        if modalidade_frete is not None:
+            modalidades_validas = {
+                _normalizar_modalidade_frete(opcao_frete.id),
+                _normalizar_modalidade_frete(opcao_frete.nome),
+            }
+            if _normalizar_modalidade_frete(modalidade_frete) not in modalidades_validas:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="A modalidade de frete informada não corresponde à opção.",
+                )
+        else:
+            modalidade_frete = opcao_frete.nome
+        if valor_frete == 0:
             modalidade_frete = opcao_frete.nome
         if prazo_entrega_dias is None:
             prazo_entrega_dias = opcao_frete.prazo_dias
         if (
             "valor_frete" in dados_checkout.model_fields_set
-            and round(dados_checkout.valor_frete, 2) != valor_frete
+            and round(dados_checkout.valor_frete, 2) != round(valor_frete, 2)
         ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,

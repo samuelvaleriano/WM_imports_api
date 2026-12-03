@@ -1,13 +1,32 @@
+import os
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from jose import JWTError, jwt
 from sqlalchemy.orm import Session
+
 from app.db.database import get_db
 from app.db.models import Usuario
-from app.schemas.usuario import UsuarioCreate, UsuarioResponse, UsuarioLogin, Token
+from app.schemas.usuario import (
+    RecuperarSenhaRequest,
+    RedefinirSenhaRequest,
+    UsuarioCreate,
+    UsuarioLogin,
+    UsuarioResponse,
+    Token,
+)
 from app.core.security import (
+    ALGORITHM,
+    get_password_reset_secret,
     hash_password,
     verify_password,
     create_access_token,
     get_current_user  
+)
+from app.services.email_service import (
+    EmailDeliveryError,
+    enviar_email_recuperacao_senha,
 )
 
 router = APIRouter(
@@ -75,8 +94,106 @@ def login_usuario(credentials: UsuarioLogin, db: Session = Depends(get_db)):
     return {
         "access_token": token_acesso,
         "token_type": "bearer",
-        "user": usuario,
+        "user": UsuarioResponse(
+            id=usuario.id,
+            nome=usuario.nome,
+            email=usuario.email,
+            role=usuario.role,
+            perfil=usuario.perfil,
+            avatar_url=usuario.avatar_url,
+            ativo=usuario.ativo,
+            criado_em=usuario.criado_em,
+        ),
     }
+
+@router.post("/recuperar-senha", status_code=status.HTTP_202_ACCEPTED)
+async def solicitar_recuperacao_senha(
+    dados: RecuperarSenhaRequest,
+    db: Session = Depends(get_db),
+):
+    base_url = (
+        os.getenv("FRONTEND_URL", "").strip()
+        or os.getenv("PUBLIC_BASE_URL", "").strip()
+        or "http://localhost:5173"
+    )
+    reset_secret = get_password_reset_secret()
+    resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+    if not resend_api_key and not reset_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="O serviço de recuperação de senha não está configurado.",
+        )
+
+    resposta = {
+        "detail": (
+            "Se o e-mail estiver cadastrado, enviaremos um link para redefinir "
+            "a senha."
+        )
+    }
+    usuario = (
+        db.query(Usuario)
+        .filter(Usuario.email == normalizar_email(str(dados.email)))
+        .first()
+    )
+    if usuario is None:
+        return resposta
+
+    token = jwt.encode(
+        {
+            "sub": usuario.email,
+            "purpose": "password_reset",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=15),
+        },
+        reset_secret,
+        algorithm=ALGORITHM,
+    )
+    link = (
+        f"{base_url.rstrip('/')}/redefinir-senha?"
+        f"{urlencode({'token': token})}"
+    )
+    try:
+        await enviar_email_recuperacao_senha(usuario.email, link)
+    except EmailDeliveryError as erro:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Não foi possível enviar o e-mail de recuperação.",
+        ) from erro
+    return resposta
+
+
+@router.post("/reset-password")
+def redefinir_senha(
+    dados: RedefinirSenhaRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        claims = jwt.decode(
+            dados.token,
+            get_password_reset_secret(),
+            algorithms=[ALGORITHM],
+        )
+    except JWTError as erro:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Token de redefinição inválido ou expirado.",
+        ) from erro
+
+    email = claims.get("sub")
+    if claims.get("purpose") != "password_reset" or not email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Token de redefinição inválido ou expirado.",
+        )
+    usuario = db.query(Usuario).filter(Usuario.email == email).first()
+    if usuario is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Token de redefinição inválido ou expirado.",
+        )
+
+    usuario.hashed_password = hash_password(dados.nova_senha)
+    db.commit()
+    return {"detail": "Senha redefinida com sucesso."}
 
 @router.get("/me", response_model=UsuarioResponse)
 def obter_usuario_logado(current_user: Usuario = Depends(get_current_user)):
