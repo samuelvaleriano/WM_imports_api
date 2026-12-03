@@ -9,7 +9,7 @@ h11==0.16.0
 idna==3.18
 httpx==0.28.1
 email-validator==2.3.0
-passlib[bcrypt]==1.7.4
+bcrypt
 psycopg2-binary==2.9.12
 pydantic==2.13.4
 pydantic_core==2.46.4

@@ -1,11 +1,13 @@
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from jose import jwt, JWTError
-from passlib.context import CryptContext
+
+import bcrypt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from jose import jwt, JWTError
 from sqlalchemy.orm import Session
+
 from app.db.database import get_db
 from app.db.models import Usuario
 
@@ -21,19 +23,21 @@ def get_password_reset_secret() -> str:
     return os.getenv("PASSWORD_RESET_SECRET", "").strip() or SECRET_KEY
 
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security_scheme = HTTPBearer()
 
-def _truncate_password(password: str) -> str:
-    return password.encode('utf-8')[:72].decode('utf-8', errors='ignore')
 
 def hash_password(password: str) -> str:
-    safe_pwd = _truncate_password(password)
-    return pwd_context.hash(safe_pwd)
+    password_bytes = password.encode("utf-8")[:72]
+    return bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode("utf-8")
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    safe_pwd = _truncate_password(plain_password)
-    return pwd_context.verify(safe_pwd, hashed_password)
+    if not isinstance(hashed_password, str) or not hashed_password:
+        return False
+    try:
+        password_bytes = plain_password.encode("utf-8")[:72]
+        return bcrypt.checkpw(password_bytes, hashed_password.encode("utf-8"))
+    except (TypeError, ValueError, UnicodeError):
+        return False
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
     to_encode = data.copy()

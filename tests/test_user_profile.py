@@ -160,6 +160,39 @@ class UserProfileTests(unittest.TestCase):
         )
         self.assertEqual(empty_name.status_code, 422)
 
+    def test_registration_and_login_support_passwords_longer_than_72_characters(self):
+        password = "senha-longa-" * 10
+        cadastro = self.client.post(
+            "/api/v1/auth/register",
+            json={
+                "nome": "Cliente Teste",
+                "email": "cliente-longo@example.com",
+                "senha": password,
+            },
+        )
+        self.assertEqual(cadastro.status_code, 201)
+
+        login = self.client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "cliente-longo@example.com",
+                "senha": password,
+            },
+        )
+        self.assertEqual(login.status_code, 200)
+
+        usuario = (
+            self.session.query(Usuario)
+            .filter_by(email="cliente-longo@example.com")
+            .one()
+        )
+        self.assertTrue(verify_password(password, usuario.hashed_password))
+        self.assertTrue(
+            verify_password(password.encode("utf-8")[:72].decode(), usuario.hashed_password)
+        )
+        self.assertFalse(verify_password(password, "malformado"))
+        self.assertFalse(verify_password(password, ""))
+
     def test_avatar_upload_saves_file_and_updates_profile(self):
         with tempfile.TemporaryDirectory() as pasta:
             with patch(
