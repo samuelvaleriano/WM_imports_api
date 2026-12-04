@@ -21,6 +21,7 @@ from app.db.models import (
 )
 from app.schemas.catalog import ProdutoResponse, ProdutoCreate, ProdutoUpdate
 from app.core.security import require_admin
+from app.services.image_processing import get_image_extension
 from app.services.product_media import upload_product_image
 from app.services.inventory_service import sincronizar_estoque_produto
 
@@ -30,12 +31,7 @@ router = APIRouter(
 )
 
 MAX_PRODUCT_IMAGES = 8
-MAX_IMAGE_SIZE = 5 * 1024 * 1024
-ALLOWED_IMAGE_TYPES = {
-    "image/png": ".png",
-    "image/webp": ".webp",
-    "image/jpeg": ".jpg",
-}
+MAX_IMAGE_SIZE = 15 * 1024 * 1024
 ProductSchema = TypeVar("ProductSchema", bound=BaseModel)
 
 
@@ -117,24 +113,26 @@ async def _upload_product_images(
     urls = []
     for file in files:
         content_type = (file.content_type or "").lower()
-        extension = ALLOWED_IMAGE_TYPES.get(content_type)
+        extension = get_image_extension(content_type, file.filename)
         if extension is None:
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail="Formato de imagem inválido. Use PNG, WEBP ou JPEG.",
+                detail=(
+                    "Formato inválido. Use JPEG, PNG, WEBP, HEIC, HEIF ou AVIF."
+                ),
             )
         content = await file.read(MAX_IMAGE_SIZE + 1)
         if len(content) > MAX_IMAGE_SIZE:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail="Cada imagem pode ter no máximo 5 MB.",
+                detail="Cada imagem pode ter no máximo 15 MB.",
             )
         if not content:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Não é possível enviar uma imagem vazia.",
             )
-        urls.append(await upload_product_image(content, content_type, extension))
+        urls.append(await upload_product_image(content))
     return urls
 
 

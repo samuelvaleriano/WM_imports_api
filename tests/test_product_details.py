@@ -1,5 +1,7 @@
+import asyncio
 import json
 import unittest
+from io import BytesIO
 from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
@@ -8,8 +10,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.exc import IntegrityError
+from starlette.datastructures import Headers, UploadFile as StarletteUploadFile
 
 from app.api.v1.produtos import (
+    _upload_product_images,
     atualizar_produto,
     excluir_produto,
     router as produtos_router,
@@ -310,6 +314,54 @@ class ProductDetailsTests(unittest.TestCase):
         self.assertEqual(data["imagens"], ["https://cdn.example.com/one.jpg"])
         self.assertEqual(data["imagens_galeria"], data["imagens"])
         upload.assert_awaited_once()
+
+    @patch("app.api.v1.produtos.upload_product_image", new_callable=AsyncMock)
+    def test_mobile_image_mime_types_and_octet_stream_extensions_are_accepted(
+        self,
+        upload,
+    ):
+        upload.side_effect = [
+            "https://cdn.example.com/photo-1.webp",
+            "https://cdn.example.com/photo-2.webp",
+            "https://cdn.example.com/photo-3.webp",
+        ]
+        files = [
+            StarletteUploadFile(
+                filename="camera.jpg",
+                file=BytesIO(b"jpeg-content"),
+                headers=Headers({"content-type": "image/jpg"}),
+            ),
+            StarletteUploadFile(
+                filename="iphone.heic",
+                file=BytesIO(b"heic-content"),
+                headers=Headers({"content-type": "application/octet-stream"}),
+            ),
+            StarletteUploadFile(
+                filename="android.avif",
+                file=BytesIO(b"avif-content"),
+                headers=Headers({"content-type": "application/octet-stream"}),
+            ),
+        ]
+
+        urls = asyncio.run(_upload_product_images(files))
+
+        self.assertEqual(len(urls), 3)
+        self.assertEqual(upload.await_count, 3)
+
+    @patch("app.api.v1.produtos.upload_product_image", new_callable=AsyncMock)
+    def test_product_upload_accepts_raw_file_larger_than_five_mb(self, upload):
+        raw_image = b"x" * (6 * 1024 * 1024)
+        upload.return_value = "https://cdn.example.com/photo.webp"
+        file = StarletteUploadFile(
+            filename="photo.jpg",
+            file=BytesIO(raw_image),
+            headers=Headers({"content-type": "image/jpeg"}),
+        )
+
+        urls = asyncio.run(_upload_product_images([file]))
+
+        self.assertEqual(urls, ["https://cdn.example.com/photo.webp"])
+        upload.assert_awaited_once_with(raw_image)
 
     def test_create_synchronizes_frontend_gallery_alias_with_database_images(self):
         response = self.client.post(

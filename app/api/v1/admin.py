@@ -1,11 +1,9 @@
 import logging
-import os
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Literal
-from uuid import uuid4
+from urllib.parse import urlsplit
 
-import httpx
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -47,7 +45,9 @@ from app.services.email_service import (
     enviar_notificacao_status_pedido,
     enviar_notificacoes_cancelamento,
 )
+from app.services.image_processing import get_image_extension
 from app.services.inventory_service import sincronizar_estoque_produto
+from app.services.product_media import upload_product_image
 from app.services.order_serialization import (
     serializar_itens_pedidos,
     status_financeiro_publico,
@@ -59,8 +59,7 @@ router = APIRouter(
 )
 logger = logging.getLogger(__name__)
 
-MAX_IMAGE_SIZE = 5 * 1024 * 1024
-ALLOWED_IMAGE_TYPES = {"image/png": ".png", "image/webp": ".webp"}
+MAX_IMAGE_SIZE = 15 * 1024 * 1024
 MESES_ABREVIADOS = (
     "Jan",
     "Fev",
@@ -126,60 +125,32 @@ def _serializar_pedidos(
 
 
 @router.post("/upload")
-def fazer_upload_imagem(
+async def fazer_upload_imagem(
     arquivo: UploadFile = File(...),
     _admin: Usuario = Depends(require_admin),
 ):
-    if arquivo.content_type not in ALLOWED_IMAGE_TYPES:
+    if get_image_extension(arquivo.content_type, arquivo.filename) is None:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Formato inválido. Envie uma imagem PNG ou WEBP.",
+            detail=(
+                "Formato inválido. Use JPEG, PNG, WEBP, HEIC, HEIF ou AVIF."
+            ),
         )
 
-    conteudo = arquivo.file.read(MAX_IMAGE_SIZE + 1)
+    conteudo = await arquivo.read(MAX_IMAGE_SIZE + 1)
     if len(conteudo) > MAX_IMAGE_SIZE:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="A imagem não pode ultrapassar 5 MB.",
+            detail="A imagem não pode ultrapassar 15 MB.",
         )
-
-    supabase_url = os.getenv("SUPABASE_URL")
-    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-    bucket = os.getenv("SUPABASE_STORAGE_BUCKET", "product-images")
-    if not supabase_url or not service_key:
+    if not conteudo:
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Upload não configurado: defina SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY.",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Não é possível enviar uma imagem vazia.",
         )
 
-    object_name = f"products/{uuid4().hex}{ALLOWED_IMAGE_TYPES[arquivo.content_type]}"
-    upload_url = (
-        f"{supabase_url.rstrip('/')}/storage/v1/object/"
-        f"{bucket}/{PurePosixPath(object_name)}"
-    )
-    try:
-        resposta = httpx.put(
-            upload_url,
-            content=conteudo,
-            headers={
-                "Authorization": f"Bearer {service_key}",
-                "apikey": service_key,
-                "Content-Type": arquivo.content_type,
-                "x-upsert": "false",
-            },
-            timeout=30,
-        )
-        resposta.raise_for_status()
-    except httpx.HTTPError as erro:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Não foi possível enviar a imagem para o Supabase Storage.",
-        ) from erro
-
-    public_url = (
-        f"{supabase_url.rstrip('/')}/storage/v1/object/public/"
-        f"{bucket}/{object_name}"
-    )
+    public_url = await upload_product_image(conteudo)
+    object_name = f"products/{PurePosixPath(urlsplit(public_url).path).name}"
     return {
         "url": public_url,
         "imagem_url": public_url,

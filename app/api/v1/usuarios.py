@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from uuid import uuid4
@@ -13,16 +14,17 @@ from app.core.uploads import AVATAR_UPLOAD_DIR
 from app.db.database import get_db
 from app.db.models import Usuario
 from app.schemas.usuario import AlterarSenhaRequest, UsuarioPerfilUpdate, UsuarioResponse
+from app.services.image_processing import (
+    ImageProcessingError,
+    get_image_extension,
+    process_image,
+)
 
 router = APIRouter(prefix="/usuarios", tags=["Usuários"])
 logger = logging.getLogger(__name__)
 
-MAX_AVATAR_SIZE = 5 * 1024 * 1024
-ALLOWED_AVATAR_TYPES = {
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-}
+MAX_AVATAR_SIZE = 15 * 1024 * 1024
+AVATAR_IMAGE_DIMENSIONS = (512, 512)
 
 
 @router.get("/me", response_model=UsuarioResponse)
@@ -51,21 +53,33 @@ async def atualizar_avatar(
     db: Session = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ) -> dict[str, str]:
-    extensao = ALLOWED_AVATAR_TYPES.get(file.content_type or "")
-    if extensao is None:
+    if get_image_extension(file.content_type, file.filename) is None:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Formato inválido. Envie uma imagem JPEG, PNG ou WEBP.",
+            detail=(
+                "Formato inválido. Use JPEG, PNG, WEBP, HEIC, HEIF ou AVIF."
+            ),
         )
 
     conteudo = await file.read(MAX_AVATAR_SIZE + 1)
     if len(conteudo) > MAX_AVATAR_SIZE:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="A imagem não pode ultrapassar 5 MB.",
+            detail="A imagem não pode ultrapassar 15 MB.",
         )
+    try:
+        conteudo = await asyncio.to_thread(
+            process_image,
+            conteudo,
+            AVATAR_IMAGE_DIMENSIONS,
+        )
+    except ImageProcessingError as erro:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(erro),
+        ) from erro
 
-    nome_arquivo = f"{current_user.id}_{uuid4().hex}{extensao}"
+    nome_arquivo = f"{current_user.id}_{uuid4().hex}.webp"
     storage = get_supabase_storage_settings()
     supabase_url = (storage.SUPABASE_URL or "").rstrip("/")
     service_key = storage.SUPABASE_SERVICE_ROLE_KEY or ""
@@ -83,7 +97,7 @@ async def atualizar_avatar(
                     headers={
                         "Authorization": f"Bearer {service_key}",
                         "apikey": service_key,
-                        "Content-Type": file.content_type or "",
+                        "Content-Type": "image/webp",
                         "x-upsert": "true",
                     },
                 )

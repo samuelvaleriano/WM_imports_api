@@ -139,9 +139,12 @@ POST  /api/v1/usuarios/me/alterar-senha
 GET   /api/v1/pedidos/meus
 ```
 
-O upload do perfil recebe o campo multipart `file`, aceita JPEG, PNG ou WEBP
-com até 5 MB e publica o arquivo em `/uploads/avatars/`. O histórico contém os
-pedidos do usuário autenticado e contadores por estado do pedido e da entrega.
+O upload do perfil recebe o campo multipart `file`, aceita JPEG, PNG, WEBP,
+HEIC, HEIF e AVIF (incluindo `application/octet-stream` com extensão reconhecida)
+com até 15 MB. As imagens são corrigidas pela orientação EXIF, redimensionadas
+para até 512 × 512 pixels e convertidas para WEBP antes de serem salvas em
+`/uploads/avatars/` ou no Supabase Storage. O histórico contém os pedidos do
+usuário autenticado e contadores por estado do pedido e da entrega.
 
 A recuperação usa `POST /api/v1/auth/recuperar-senha` com `{"email": "..."}`;
 o link enviado expira em 15 minutos e o formulário frontend deve enviar
@@ -277,8 +280,10 @@ SUPABASE_STORAGE_BUCKET=product-images
 ```
 
 Crie no Supabase um bucket público chamado `product-images` (ou use o nome
-definido em `SUPABASE_STORAGE_BUCKET`). O upload administrativo legado continua
-aceitando um arquivo PNG/WEBP de até 5 MB:
+definido em `SUPABASE_STORAGE_BUCKET`). Os uploads de produto aceitam JPEG, PNG,
+WEBP, HEIC, HEIF e AVIF (incluindo `application/octet-stream` com extensão
+reconhecida), até 15 MB por arquivo, e são redimensionados e convertidos para
+WEBP antes do envio:
 
 ```text
 POST /api/v1/admin/upload
@@ -287,8 +292,10 @@ POST /api/admin/upload
 
 Para cadastrar produto com vários arquivos, envie `multipart/form-data` para
 `POST /api/v1/produtos/` com `dados` como JSON e repita o campo `imagens` para
-cada arquivo (PNG, WEBP ou JPEG; até 8 imagens, 5 MB cada). A edição continua
-aceitando JSON e pode atualizar a lista pelo campo `imagens`:
+cada arquivo (até 8 imagens, 15 MB cada). Fotos de perfil aceitam os mesmos
+formatos e limite, são convertidas para WEBP e redimensionadas para no máximo
+512 × 512 pixels. A edição continua aceitando JSON e pode atualizar a lista pelo
+campo `imagens`:
 
 ```text
 POST  /api/v1/produtos/
@@ -399,7 +406,8 @@ O `PATCH` recebe `{ "campanhas": [...] }`. Cada campanha pode ter `id` para
 atualizar uma existente ou omitir o campo para criar uma nova. Campanhas que
 não vierem na lista são removidas. `imagem_url` deve ser uma URL HTTP/HTTPS
 pública e `frase_promocional` não pode ser vazia. O upload retorna
-`imagem_url` e aceita somente PNG/WEBP com até 5 MB. O `GET` sempre retorna
+`imagem_url`, aceita os formatos mobile descritos acima até 15 MB e armazena a
+imagem convertida para WEBP. O `GET` sempre retorna
 `{ "campanhas": [...] }`, inclusive quando a lista está vazia.
 
 ### Consulta de CEP

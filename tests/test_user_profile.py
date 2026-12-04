@@ -2,11 +2,14 @@ import os
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from PIL import Image
+from pillow_heif import from_pillow
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -25,6 +28,16 @@ from app.core.security import (
 )
 from app.db.database import Base, get_db
 from app.db.models import ItemPedido, Pedido, Produto, TamanhoEnum, Usuario, VariacaoProduto
+
+
+def _image_bytes(image_format: str, size: tuple[int, int] = (32, 24)) -> bytes:
+    image = Image.new("RGB", size, color=(30, 160, 90))
+    output = BytesIO()
+    if image_format == "HEIC":
+        from_pillow(image).save(output)
+    else:
+        image.save(output, format=image_format)
+    return output.getvalue()
 
 
 class UserProfileTests(unittest.TestCase):
@@ -195,6 +208,7 @@ class UserProfileTests(unittest.TestCase):
         self.assertFalse(verify_password(password, ""))
 
     def test_avatar_upload_saves_file_and_updates_profile(self):
+        image_content = _image_bytes("WEBP")
         with tempfile.TemporaryDirectory() as pasta:
             with patch(
                 "app.api.v1.usuarios.AVATAR_UPLOAD_DIR",
@@ -214,7 +228,7 @@ class UserProfileTests(unittest.TestCase):
                         files={
                             "file": (
                                 "avatar.webp",
-                                b"avatar-bytes",
+                                image_content,
                                 "image/webp",
                             )
                         },
@@ -227,7 +241,9 @@ class UserProfileTests(unittest.TestCase):
                 rf"^/uploads/avatars/{self.customer_id}_[0-9a-f]{{32}}\.webp$",
             )
             arquivo = Path(pasta) / Path(avatar_url).name
-            self.assertEqual(arquivo.read_bytes(), b"avatar-bytes")
+            with Image.open(arquivo) as image:
+                self.assertEqual(image.format, "WEBP")
+                self.assertLessEqual(max(image.size), 512)
             self.session.expire_all()
             self.assertEqual(
                 self.session.get(Usuario, self.customer_id).avatar_url,
@@ -240,7 +256,72 @@ class UserProfileTests(unittest.TestCase):
             self.assertEqual(login.status_code, 200)
             self.assertEqual(login.json()["user"]["avatar_url"], avatar_url)
 
+    def test_avatar_upload_accepts_mobile_jpg_and_octet_stream_heic(self):
+        mobile_photos = (
+            ("camera.jpg", "image/jpg", _image_bytes("JPEG")),
+            (
+                "iphone.heic",
+                "application/octet-stream",
+                _image_bytes("HEIC"),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as pasta:
+            with patch(
+                "app.api.v1.usuarios.AVATAR_UPLOAD_DIR",
+                Path(pasta),
+            ), patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_URL": "",
+                    "SUPABASE_SERVICE_ROLE_KEY": "",
+                    "PUBLIC_BASE_URL": "",
+                    "FRONTEND_URL": "",
+                },
+            ):
+                for filename, content_type, content in mobile_photos:
+                    with self.subTest(filename=filename):
+                        response = self.client.post(
+                            "/api/v1/usuarios/me/avatar",
+                            files={
+                                "file": (filename, content, content_type),
+                            },
+                        )
+
+                        self.assertEqual(response.status_code, 200, response.text)
+                        avatar_url = response.json()["avatar_url"]
+                        self.assertTrue(avatar_url.endswith(".webp"))
+                        with Image.open(Path(pasta) / Path(avatar_url).name) as image:
+                            self.assertEqual(image.format, "WEBP")
+
+    def test_avatar_upload_accepts_raw_file_larger_than_five_mb(self):
+        processed_image = _image_bytes("WEBP")
+        raw_image = b"x" * (6 * 1024 * 1024)
+        with tempfile.TemporaryDirectory() as pasta:
+            with patch(
+                "app.api.v1.usuarios.AVATAR_UPLOAD_DIR",
+                Path(pasta),
+            ), patch(
+                "app.api.v1.usuarios.process_image",
+                return_value=processed_image,
+            ) as process_image, patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_URL": "",
+                    "SUPABASE_SERVICE_ROLE_KEY": "",
+                    "PUBLIC_BASE_URL": "",
+                    "FRONTEND_URL": "",
+                },
+            ):
+                response = self.client.post(
+                    "/api/v1/usuarios/me/avatar",
+                    files={"file": ("large.jpg", raw_image, "image/jpeg")},
+                )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        process_image.assert_called_once_with(raw_image, (512, 512))
+
     def test_avatar_upload_uses_configured_supabase_storage(self):
+        image_content = _image_bytes("PNG")
         response_mock = Mock()
         response_mock.raise_for_status = Mock()
         client_mock = AsyncMock()
@@ -261,7 +342,7 @@ class UserProfileTests(unittest.TestCase):
             ):
                 response = self.client.post(
                     "/api/v1/usuarios/me/avatar",
-                    files={"file": ("avatar.png", b"avatar-bytes", "image/png")},
+                    files={"file": ("avatar.png", image_content, "image/png")},
                 )
 
         self.assertEqual(response.status_code, 200)
@@ -269,7 +350,7 @@ class UserProfileTests(unittest.TestCase):
         self.assertRegex(
             avatar_url,
             r"^https://storage\.example\.com/storage/v1/object/public/"
-            rf"uploads/avatars/{self.customer_id}_[0-9a-f]{{32}}\.png$",
+            rf"uploads/avatars/{self.customer_id}_[0-9a-f]{{32}}\.webp$",
         )
         client_mock.post.assert_awaited_once()
         self.assertEqual(
@@ -281,9 +362,12 @@ class UserProfileTests(unittest.TestCase):
             "true",
         )
         self.assertEqual(
-            client_mock.post.call_args.kwargs["content"],
-            b"avatar-bytes",
+            client_mock.post.call_args.kwargs["headers"]["Content-Type"],
+            "image/webp",
         )
+        uploaded_content = client_mock.post.call_args.kwargs["content"]
+        with Image.open(BytesIO(uploaded_content)) as image:
+            self.assertEqual(image.format, "WEBP")
         self.session.expire_all()
         self.assertEqual(
             self.session.get(Usuario, self.customer_id).avatar_url,
@@ -291,6 +375,7 @@ class UserProfileTests(unittest.TestCase):
         )
 
     def test_avatar_upload_reports_supabase_http_failure(self):
+        image_content = _image_bytes("PNG")
         response_mock = Mock(text="storage denied")
         response_mock.raise_for_status.side_effect = httpx.HTTPStatusError(
             "request failed",
@@ -322,7 +407,7 @@ class UserProfileTests(unittest.TestCase):
             ):
                 response = self.client.post(
                     "/api/v1/usuarios/me/avatar",
-                    files={"file": ("avatar.png", b"avatar-bytes", "image/png")},
+                    files={"file": ("avatar.png", image_content, "image/png")},
                 )
 
         self.assertEqual(response.status_code, 502)

@@ -1,14 +1,18 @@
+import asyncio
 import os
 from uuid import uuid4
 
 import httpx
 from fastapi import HTTPException, status
 
+from app.services.image_processing import ImageProcessingError, process_image
+
+
+PRODUCT_IMAGE_DIMENSIONS = (1600, 1600)
+
 
 async def upload_product_image(
     content: bytes,
-    content_type: str,
-    extension: str,
 ) -> str:
     supabase_url = os.getenv("SUPABASE_URL")
     service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
@@ -22,7 +26,19 @@ async def upload_product_image(
             ),
         )
 
-    object_name = f"products/{uuid4().hex}{extension}"
+    try:
+        processed_content = await asyncio.to_thread(
+            process_image,
+            content,
+            PRODUCT_IMAGE_DIMENSIONS,
+        )
+    except ImageProcessingError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(error),
+        ) from error
+
+    object_name = f"products/{uuid4().hex}.webp"
     upload_url = (
         f"{supabase_url.rstrip('/')}/storage/v1/object/{bucket}/{object_name}"
     )
@@ -30,11 +46,11 @@ async def upload_product_image(
         async with httpx.AsyncClient(timeout=60) as client:
             response = await client.put(
                 upload_url,
-                content=content,
+                content=processed_content,
                 headers={
                     "Authorization": f"Bearer {service_key}",
                     "apikey": service_key,
-                    "Content-Type": content_type,
+                    "Content-Type": "image/webp",
                     "x-upsert": "false",
                 },
             )
