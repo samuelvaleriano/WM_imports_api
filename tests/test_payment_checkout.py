@@ -173,6 +173,7 @@ class PaymentCheckoutTests(unittest.TestCase):
                 ]
             },
         }
+        tarefas = BackgroundTasks()
 
         with patch.dict(os.environ, {"FRETE_GRATIS_MINIMO": ""}):
             with patch("app.api.v1.pagamentos.validar_configuracao_mp"):
@@ -186,6 +187,7 @@ class PaymentCheckoutTests(unittest.TestCase):
                     ) as consultar:
                         resposta = pagar_com_pix(
                             checkout,
+                            tarefas,
                             self.session,
                             usuario,
                         )
@@ -198,6 +200,11 @@ class PaymentCheckoutTests(unittest.TestCase):
         self.assertEqual(resposta.pedido_id, 1)
         self.assertEqual(resposta.valor_frete, 18.9)
         self.assertEqual(resposta.total, 38.9)
+        self.assertEqual(len(tarefas.tasks), 1)
+        self.assertEqual(
+            tarefas.tasks[0].func.__name__,
+            "enviar_notificacoes_novo_pedido",
+        )
         self.assertEqual(resposta.model_dump()["qr_code"], "pix-copy-paste")
         self.assertEqual(resposta.model_dump()["qr_code_base64"], "encoded-qr")
         self.assertEqual(
@@ -330,6 +337,7 @@ class PaymentCheckoutTests(unittest.TestCase):
                             ):
                                 resposta = pagar_com_pix(
                                     checkout,
+                                    BackgroundTasks(),
                                     self.session,
                                     usuario,
                                 )
@@ -499,7 +507,12 @@ class PaymentCheckoutTests(unittest.TestCase):
         for usuario in invalid_users:
             with self.subTest(email=usuario.email, nome=usuario.nome):
                 with self.assertRaises(HTTPException) as erro:
-                    pagar_com_pix(checkout, self.session, usuario)
+                    pagar_com_pix(
+                        checkout,
+                        BackgroundTasks(),
+                        self.session,
+                        usuario,
+                    )
                 self.assertEqual(erro.exception.status_code, 422)
 
         self.assertEqual(self.session.query(Pedido).count(), 0)
@@ -831,6 +844,118 @@ class PaymentCheckoutTests(unittest.TestCase):
             pedido_pago.data_limite_entrega - pedido_pago.data_pagamento,
             timedelta(days=2),
         )
+
+    def test_card_pending_order_schedules_new_order_notifications(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=10.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        variacao = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=5,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, variacao])
+        self.session.commit()
+        checkout = PagamentoCartaoCreate(
+            itens=[{"variacao_id": variacao.id, "quantidade": 1}],
+            cpf="52998224725",
+            token="token-seguro",
+            installments=1,
+            payment_method_id="visa",
+        )
+        tarefas = BackgroundTasks()
+        with patch("app.api.v1.pagamentos.validar_configuracao_mp"):
+            with patch(
+                "app.api.v1.pagamentos.criar_pagamento_cartao",
+                return_value={"id": "ORDER-PENDING", "status": "pending"},
+            ):
+                with patch(
+                    "app.api.v1.pagamentos.enviar_notificacoes_novo_pedido",
+                    new_callable=AsyncMock,
+                ) as enviar:
+                    resposta = pagar_com_cartao(
+                        checkout, tarefas, self.session, usuario
+                    )
+                    self.assertEqual(resposta.status, "pending")
+                    self.assertEqual(len(tarefas.tasks), 1)
+                    asyncio.run(tarefas())
+
+        enviar.assert_awaited_once()
+        dados_email = enviar.await_args.args[0]
+        self.assertEqual(dados_email.pedido_id, resposta.pedido_id)
+        self.assertEqual(dados_email.cliente_email, "ana@example.com")
+        self.assertEqual(dados_email.itens[0].nome, "Camisa")
+
+    def test_pix_immediate_approval_schedules_payment_notifications(self):
+        usuario = Usuario(
+            nome="Ana Silva",
+            email="ana@example.com",
+            hashed_password="not-used",
+        )
+        produto = Produto(
+            time_id=1,
+            nome="Camisa",
+            preco=10.0,
+            imagem_capa="camisa.png",
+            ativo=True,
+        )
+        variacao = VariacaoProduto(
+            tamanho=TamanhoEnum.M,
+            estoque=5,
+            produto=produto,
+        )
+        self.session.add_all([usuario, produto, variacao])
+        self.session.commit()
+        checkout = PagamentoPixCreate(
+            itens=[{"variacao_id": variacao.id, "quantidade": 1}],
+            cpf="52998224725",
+        )
+        tarefas = BackgroundTasks()
+        resposta_gateway = {
+            "id": "ORDER-PIX-APPROVED",
+            "status": "approved",
+            "transactions": {
+                "payments": [
+                    {
+                        "id": "PAY-PIX-APPROVED",
+                        "payment_method": {
+                            "id": "pix",
+                            "type": "bank_transfer",
+                            "qr_code": "pix-copy-paste",
+                            "qr_code_base64": "encoded-qr",
+                            "external_resource_url": "https://mp.example/ticket",
+                        },
+                    }
+                ]
+            },
+        }
+        with patch("app.api.v1.pagamentos.validar_configuracao_mp"):
+            with patch(
+                "app.api.v1.pagamentos.criar_pagamento_pix",
+                return_value=resposta_gateway,
+            ):
+                with patch(
+                    "app.api.v1.pagamentos.enviar_notificacoes_pedido",
+                    new_callable=AsyncMock,
+                ) as enviar:
+                    resposta = pagar_com_pix(
+                        checkout, tarefas, self.session, usuario
+                    )
+                    self.assertEqual(resposta.status, "approved")
+                    self.assertEqual(len(tarefas.tasks), 1)
+                    asyncio.run(tarefas())
+
+        enviar.assert_awaited_once()
+        self.assertEqual(enviar.await_args.args[0].cliente_email, "ana@example.com")
 
 
 if __name__ == "__main__":

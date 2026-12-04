@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -41,7 +42,9 @@ from app.schemas.admin import (
 from app.schemas.usuario import UsuarioCreate, UsuarioResponse
 from app.services.email_service import (
     DadosPedidoCancelamentoEmail,
+    DadosStatusPedidoEmail,
     ItemEmail,
+    enviar_notificacao_status_pedido,
     enviar_notificacoes_cancelamento,
 )
 from app.services.inventory_service import sincronizar_estoque_produto
@@ -54,6 +57,7 @@ router = APIRouter(
     prefix="/admin",
     tags=["Administração"],
 )
+logger = logging.getLogger(__name__)
 
 MAX_IMAGE_SIZE = 5 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {"image/png": ".png", "image/webp": ".webp"}
@@ -523,6 +527,7 @@ def obter_pedido_admin(
 def atualizar_status_entrega(
     pedido_id: int,
     atualizacao: PedidoStatusEntregaUpdate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     _admin: Usuario = Depends(require_admin),
 ):
@@ -565,6 +570,25 @@ def atualizar_status_entrega(
         pedido.data_entrega = agora
     db.commit()
     db.refresh(pedido)
+    cliente = db.query(Usuario).filter(Usuario.id == pedido.usuario_id).first()
+    if cliente is None:
+        logger.error(
+            "Não foi possível notificar a atualização do pedido %s: "
+            "cliente %s não encontrado.",
+            pedido.id,
+            pedido.usuario_id,
+        )
+    else:
+        background_tasks.add_task(
+            enviar_notificacao_status_pedido,
+            DadosStatusPedidoEmail(
+                pedido_id=int(pedido.id),
+                cliente_nome=str(cliente.nome or "Cliente"),
+                cliente_email=str(cliente.email),
+                total=float(pedido.total),
+                status_entrega=str(pedido.status_entrega),
+            ),
+        )
     return _serializar_pedidos([pedido], db)[0]
 
 

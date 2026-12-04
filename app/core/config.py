@@ -10,6 +10,19 @@ class SupabaseStorageSettings:
     SUPABASE_STORAGE_BUCKET: str = "uploads"
 
 
+@dataclass(frozen=True)
+class EmailSettings:
+    RESEND_API_KEY: str | None = None
+    SMTP_HOST: str | None = None
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str | None = None
+    SMTP_PASSWORD: str | None = None
+    SMTP_USE_TLS: bool = True
+    EMAIL_FROM: str | None = None
+    ADMIN_EMAIL: str | None = None
+    LOJISTA_EMAIL: str | None = None
+
+
 DEFAULT_CORS_ORIGINS = (
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -28,6 +41,30 @@ def get_supabase_storage_settings() -> SupabaseStorageSettings:
         SUPABASE_STORAGE_BUCKET=(
             os.getenv("SUPABASE_STORAGE_BUCKET", "").strip() or "uploads"
         ),
+    )
+
+
+def get_email_settings() -> EmailSettings:
+    port = os.getenv("SMTP_PORT", "").strip()
+    smtp_host = os.getenv("SMTP_HOST", "").strip() or None
+    resend_api_key = os.getenv("RESEND_API_KEY", "").strip() or None
+    use_tls = os.getenv("SMTP_USE_TLS", "true").strip().lower()
+    try:
+        smtp_port = int(port) if port else 587
+    except ValueError as error:
+        if smtp_host and not resend_api_key:
+            raise ValueError("SMTP_PORT deve ser um número inteiro.") from error
+        smtp_port = 587
+    return EmailSettings(
+        RESEND_API_KEY=resend_api_key,
+        SMTP_HOST=smtp_host,
+        SMTP_PORT=smtp_port,
+        SMTP_USERNAME=os.getenv("SMTP_USERNAME", "").strip() or None,
+        SMTP_PASSWORD=os.getenv("SMTP_PASSWORD", "") or None,
+        SMTP_USE_TLS=use_tls not in {"0", "false", "no", "off"},
+        EMAIL_FROM=os.getenv("EMAIL_FROM", "").strip() or None,
+        ADMIN_EMAIL=os.getenv("ADMIN_EMAIL", "").strip() or None,
+        LOJISTA_EMAIL=os.getenv("LOJISTA_EMAIL", "").strip() or None,
     )
 
 

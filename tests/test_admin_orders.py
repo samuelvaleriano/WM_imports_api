@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -145,6 +146,23 @@ class AdminOrderTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 409)
+
+    def test_delivery_status_change_schedules_customer_notification(self):
+        with patch(
+            "app.api.v1.admin.enviar_notificacao_status_pedido",
+            new_callable=AsyncMock,
+        ) as enviar:
+            response = self.client.patch(
+                f"/api/v1/admin/pedidos/{self.pedido.id}/status-entrega",
+                json={"status_entrega": "enviado"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        enviar.assert_awaited_once()
+        dados_email = enviar.await_args.args[0]
+        self.assertEqual(dados_email.pedido_id, self.pedido.id)
+        self.assertEqual(dados_email.cliente_email, "ana@example.com")
+        self.assertEqual(dados_email.status_entrega, "enviado")
 
     def test_order_detail_and_monthly_revenue_are_database_backed(self):
         detail = self.client.get(f"/api/v1/admin/pedidos/{self.pedido.id}")

@@ -5,10 +5,14 @@ from unittest.mock import AsyncMock, patch
 from app.services.email_service import (
     DadosPedidoCancelamentoEmail,
     DadosPedidoEmail,
+    DadosStatusPedidoEmail,
     ItemEmail,
     assunto_cancelamento_cliente,
     assunto_cancelamento_lojista,
+    enviar_notificacao_status_pedido,
     enviar_notificacoes_cancelamento,
+    enviar_notificacoes_novo_pedido,
+    enviar_notificacoes_pedido,
     gerar_email_confirmacao_cliente,
     gerar_email_alerta_lojista,
     gerar_email_cancelamento_cliente,
@@ -36,6 +40,32 @@ class _MockEmailClient:
     async def post(self, url, headers, json):
         self.requests.append({"url": url, "headers": headers, "json": json})
         return _EmailResponse()
+
+
+class _MockSMTP:
+    messages = []
+    connections = []
+
+    def __init__(self, host, port, timeout):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.connections.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def starttls(self, context):
+        self.tls_context = context
+
+    def login(self, username, password):
+        self.credentials = (username, password)
+
+    def send_message(self, message):
+        self.messages.append(message)
 
 
 class EmailServiceTemplateTests(unittest.TestCase):
@@ -278,6 +308,104 @@ class EmailServiceTemplateTests(unittest.TestCase):
             "Venda Cancelada - Pedido #42 - WM Imports",
         )
         sleep.assert_awaited_once_with(0.6)
+
+    def test_order_notifications_use_resend_for_customer_and_shop(self):
+        dados = self._dados_nova_venda("https://cdn.example.com/camisa.png")
+        _MockEmailClient.requests = []
+        with patch.dict(
+            "os.environ",
+            {
+                "RESEND_API_KEY": "re_test_key",
+                "EMAIL_FROM": "WM Imports <test@example.com>",
+                "ADMIN_EMAIL": "admin@example.com",
+            },
+            clear=True,
+        ), patch(
+            "app.services.email_service.httpx.AsyncClient",
+            _MockEmailClient,
+        ):
+            asyncio.run(enviar_notificacoes_pedido(dados))
+
+        self.assertEqual(len(_MockEmailClient.requests), 2)
+        self.assertEqual(
+            [request["json"]["to"][0] for request in _MockEmailClient.requests],
+            ["ana@example.com", "admin@example.com"],
+        )
+
+    def test_new_order_notifications_use_smtp_fallback_for_both_recipients(self):
+        dados = self._dados_nova_venda(None)
+        _MockSMTP.messages = []
+        _MockSMTP.connections = []
+        with patch.dict(
+            "os.environ",
+            {
+                "SMTP_HOST": "smtp.example.com",
+                "SMTP_PORT": "587",
+                "SMTP_USERNAME": "mailer@example.com",
+                "SMTP_PASSWORD": "smtp-secret",
+                "SMTP_USE_TLS": "true",
+                "LOJISTA_EMAIL": "lojista@example.com",
+                "EMAIL_FROM": "WM Imports <mailer@example.com>",
+            },
+            clear=True,
+        ), patch(
+            "app.services.email_service.smtplib.SMTP",
+            _MockSMTP,
+        ):
+            asyncio.run(enviar_notificacoes_novo_pedido(dados))
+
+        self.assertEqual(len(_MockSMTP.messages), 2)
+        self.assertEqual(
+            [message["To"] for message in _MockSMTP.messages],
+            ["ana@example.com", "lojista@example.com"],
+        )
+        self.assertIn("Pedido recebido", _MockSMTP.messages[0]["Subject"])
+        self.assertIn("Novo pedido recebido", _MockSMTP.messages[1]["Subject"])
+        self.assertTrue(all(connection.tls_context for connection in _MockSMTP.connections))
+        self.assertTrue(
+            all(
+                connection.credentials
+                == ("mailer@example.com", "smtp-secret")
+                for connection in _MockSMTP.connections
+            )
+        )
+
+    def test_delivery_status_notifications_include_customer_and_shop(self):
+        dados = DadosStatusPedidoEmail(
+            pedido_id=42,
+            cliente_nome="Ana Silva",
+            cliente_email="ana@example.com",
+            total=117.8,
+            status_entrega="enviado",
+        )
+        _MockEmailClient.requests = []
+        with patch.dict(
+            "os.environ",
+            {
+                "RESEND_API_KEY": "re_test_key",
+                "LOJISTA_EMAIL": "lojista@example.com",
+            },
+            clear=True,
+        ), patch(
+            "app.services.email_service.httpx.AsyncClient",
+            _MockEmailClient,
+        ):
+            asyncio.run(enviar_notificacao_status_pedido(dados))
+
+        self.assertEqual(
+            [request["json"]["to"][0] for request in _MockEmailClient.requests],
+            ["ana@example.com", "lojista@example.com"],
+        )
+        self.assertIn("está a caminho", _MockEmailClient.requests[0]["json"]["html"])
+
+    def test_missing_email_provider_logs_required_configuration(self):
+        dados = self._dados_nova_venda(None)
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+                asyncio.run(enviar_notificacoes_pedido(dados))
+
+        self.assertIn("RESEND_API_KEY", logs.output[0])
+        self.assertIn("SMTP_HOST", logs.output[0])
 
 
 if __name__ == "__main__":

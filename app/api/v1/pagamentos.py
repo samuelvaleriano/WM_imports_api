@@ -20,6 +20,7 @@ from app.schemas.pagamento import (
 from app.services.email_service import (
     DadosPedidoEmail,
     ItemEmail,
+    enviar_notificacoes_novo_pedido,
     enviar_notificacoes_pedido,
     normalizar_imagem_url,
 )
@@ -381,16 +382,10 @@ def _formatar_data_limite_entrega(data: Optional[datetime]) -> Optional[str]:
     return data_hora.split(" às ", 1)[0] if data_hora else None
 
 
-def _preparar_notificacao_pedido(
+def _montar_dados_email_pedido(
     pedido: Pedido,
     db: Session,
 ) -> Optional[DadosPedidoEmail]:
-    if (
-        pedido.status_pagamento != "approved"
-        or pedido.notificacao_pagamento_enfileirada
-    ):
-        return None
-
     usuario = db.query(Usuario).filter(Usuario.id == pedido.usuario_id).first()
     if usuario is None:
         logger.error(
@@ -458,8 +453,37 @@ def _preparar_notificacao_pedido(
             pedido.data_limite_entrega
         ),
     )
+    return dados
+
+
+def _preparar_notificacao_pedido(
+    pedido: Pedido,
+    db: Session,
+) -> Optional[DadosPedidoEmail]:
+    if (
+        pedido.status_pagamento != "approved"
+        or pedido.notificacao_pagamento_enfileirada
+    ):
+        return None
+    dados = _montar_dados_email_pedido(pedido, db)
+    if dados is None:
+        return None
     pedido.notificacao_pagamento_enfileirada = True
     return dados
+
+
+def _preparar_notificacao_novo_pedido(
+    pedido: Pedido,
+    db: Session,
+) -> Optional[DadosPedidoEmail]:
+    if pedido.status_pagamento not in {
+        "action_required",
+        "pending",
+        "in_process",
+        "created",
+    }:
+        return None
+    return _montar_dados_email_pedido(pedido, db)
 
 
 @router.post(
@@ -469,6 +493,7 @@ def _preparar_notificacao_pedido(
 )
 def pagar_com_pix(
     checkout: PagamentoPixCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     usuario: Usuario = Depends(get_current_user),
 ) -> PagamentoPixResponse:
@@ -573,7 +598,20 @@ def pagar_com_pix(
     if pedido.status_pagamento == "approved":
         _marcar_pedido_pago(pedido)
         _baixar_estoque(pedido, db)
+    dados_email = _preparar_notificacao_pedido(pedido, db)
+    dados_novo_pedido = (
+        None
+        if dados_email is not None
+        else _preparar_notificacao_novo_pedido(pedido, db)
+    )
     db.commit()
+    if dados_email is not None:
+        background_tasks.add_task(enviar_notificacoes_pedido, dados_email)
+    elif dados_novo_pedido is not None:
+        background_tasks.add_task(
+            enviar_notificacoes_novo_pedido,
+            dados_novo_pedido,
+        )
     return PagamentoPixResponse(
         pedido_id=pedido.id,
         payment_id=pedido.mp_payment_id,
@@ -685,9 +723,19 @@ def pagar_com_cartao(
         _marcar_pedido_pago(pedido)
         _baixar_estoque(pedido, db)
     dados_email = _preparar_notificacao_pedido(pedido, db)
+    dados_novo_pedido = (
+        None
+        if dados_email is not None
+        else _preparar_notificacao_novo_pedido(pedido, db)
+    )
     db.commit()
     if dados_email is not None:
         background_tasks.add_task(enviar_notificacoes_pedido, dados_email)
+    elif dados_novo_pedido is not None:
+        background_tasks.add_task(
+            enviar_notificacoes_novo_pedido,
+            dados_novo_pedido,
+        )
     return PagamentoCartaoResponse(
         pedido_id=pedido.id,
         payment_id=pedido.mp_payment_id,

@@ -3,11 +3,16 @@ import html
 import ipaddress
 import logging
 import os
+import smtplib
+import ssl
 from dataclasses import dataclass
+from email.message import EmailMessage
 from typing import Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+
+from app.core.config import EmailSettings, get_email_settings
 
 
 logger = logging.getLogger("uvicorn.error")
@@ -63,6 +68,15 @@ class DadosPedidoCancelamentoEmail:
     data_cancelamento: str
     pagamento_realizado: bool
     estoque_devolvido: bool
+
+
+@dataclass(frozen=True)
+class DadosStatusPedidoEmail:
+    pedido_id: int
+    cliente_nome: str
+    cliente_email: str
+    total: float
+    status_entrega: str
 
 
 def _escapar(valor: object) -> str:
@@ -309,6 +323,90 @@ def gerar_email_confirmacao_cliente(dados: DadosPedidoEmail) -> str:
     return _layout_email(conteudo)
 
 
+def gerar_email_novo_pedido_cliente(dados: DadosPedidoEmail) -> str:
+    conteudo = (
+        '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
+        'border-radius:20px;background-color:#1F2937;color:#D1D5DB;'
+        'font-size:13px;font-weight:700;">PEDIDO RECEBIDO</div>'
+        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f'Olá, {_escapar(dados.cliente_nome)}!</h1>'
+        '<p style="margin:0;color:#D1D5DB;line-height:1.6;">'
+        f'Recebemos seu pedido <strong style="color:#FFFFFF;">'
+        f'#{dados.pedido_id}</strong>. O pagamento está aguardando confirmação.'
+        '</p>'
+        f"{_tabela_itens_cliente(dados)}"
+        '<p style="margin:16px 0 0;text-align:right;color:#D1D5DB;">'
+        "Total do pedido: "
+        f'<strong style="color:#10B981;font-size:20px;">'
+        f"{_formatar_moeda(dados.total)}</strong></p>"
+    )
+    return _layout_email(conteudo)
+
+
+def gerar_email_novo_pedido_lojista(dados: DadosPedidoEmail) -> str:
+    conteudo = (
+        '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
+        'border-radius:20px;background-color:#1F2937;color:#D1D5DB;'
+        'font-size:13px;font-weight:700;">NOVO PEDIDO • AGUARDANDO PAGAMENTO'
+        '</div>'
+        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f'Pedido #{dados.pedido_id}</h1>'
+        '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
+        'style="width:100%;border-collapse:collapse;">'
+        f"{_linha_informacao('Cliente', dados.cliente_nome)}"
+        f"{_linha_informacao('E-mail', dados.cliente_email)}"
+        f"{_linha_informacao('Data/Hora', dados.data_hora_compra)}"
+        f"{_linha_informacao('Forma de pagamento', dados.metodo_pagamento)}"
+        f"{_linha_informacao('Endereço de entrega', dados.endereco_entrega or 'Retirada na loja')}"
+        "</table>"
+        f"{_tabela_itens_cliente(dados)}"
+        '<p style="margin:16px 0 0;text-align:right;color:#D1D5DB;">'
+        "Total do pedido: "
+        f'<strong style="color:#10B981;font-size:20px;">'
+        f"{_formatar_moeda(dados.total)}</strong></p>"
+    )
+    return _layout_email(conteudo)
+
+
+def gerar_email_status_pedido(
+    dados: DadosStatusPedidoEmail,
+    para_lojista: bool = False,
+) -> str:
+    status_texto = {
+        "enviado": "está a caminho",
+        "entregue": "foi entregue",
+    }.get(dados.status_entrega, dados.status_entrega)
+    if para_lojista:
+        saudacao = (
+            f'O pedido <strong style="color:#FFFFFF;">#{dados.pedido_id}</strong> '
+            f'de {_escapar(dados.cliente_nome)} {status_texto}.'
+        )
+    else:
+        saudacao = (
+            f'Seu pedido <strong style="color:#FFFFFF;">#{dados.pedido_id}</strong> '
+            f'{status_texto}.'
+        )
+    titulo = (
+        "Atualização do pedido"
+        if para_lojista
+        else f"Olá, {_escapar(dados.cliente_nome)}!"
+    )
+    conteudo = (
+        '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
+        'border-radius:20px;background-color:#064E3B;color:#6EE7B7;'
+        'font-size:13px;font-weight:700;">ATUALIZAÇÃO DO PEDIDO</div>'
+        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f"{titulo}</h1>"
+        '<p style="margin:0;color:#D1D5DB;line-height:1.6;">'
+        f"{saudacao}</p>"
+        '<p style="margin:16px 0 0;text-align:right;color:#D1D5DB;">'
+        "Total do pedido: "
+        f'<strong style="color:#10B981;font-size:20px;">'
+        f"{_formatar_moeda(dados.total)}</strong></p>"
+    )
+    return _layout_email(conteudo)
+
+
 def gerar_email_alerta_lojista(dados: DadosPedidoEmail) -> str:
     endereco = dados.endereco_entrega or "Retirada na loja"
     modalidade = dados.modalidade_frete or "Retirada na loja"
@@ -493,69 +591,181 @@ def gerar_email_cancelamento_lojista(
     return _layout_email(conteudo)
 
 
-async def _enviar_email(
-    client: httpx.AsyncClient,
-    api_key: str,
+def _enviar_email_smtp(
+    settings: EmailSettings,
     email_from: str,
     destinatario: str,
     assunto: str,
     conteudo_html: str,
 ) -> None:
-    logger.info(
-        "Iniciando envio de e-mail Resend para destinatário %s, assunto=%s.",
-        destinatario,
-        assunto,
-    )
-    try:
-        resposta = await client.post(
-            _RESEND_URL,
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={
-                "from": email_from,
-                "to": [destinatario],
-                "subject": assunto,
-                "html": conteudo_html,
-            },
-        )
-        if resposta.status_code >= 400:
-            logger.error(
-                "Resend falhou para %s: status_code=%s response=%s",
-                destinatario,
-                resposta.status_code,
-                resposta.text,
+    if not settings.SMTP_HOST:
+        raise EmailDeliveryError("SMTP_HOST não configurado.")
+
+    mensagem = EmailMessage()
+    mensagem["From"] = email_from
+    mensagem["To"] = destinatario
+    mensagem["Subject"] = assunto
+    mensagem.set_content("Este e-mail contém uma versão HTML.")
+    mensagem.add_alternative(conteudo_html, subtype="html")
+
+    smtp_ssl = settings.SMTP_PORT == 465
+    smtp_client = smtplib.SMTP_SSL if smtp_ssl else smtplib.SMTP
+    with smtp_client(
+        settings.SMTP_HOST,
+        settings.SMTP_PORT,
+        timeout=_REQUEST_TIMEOUT,
+    ) as servidor:
+        if not smtp_ssl and settings.SMTP_USE_TLS:
+            servidor.starttls(context=ssl.create_default_context())
+        if settings.SMTP_USERNAME:
+            servidor.login(
+                settings.SMTP_USERNAME,
+                settings.SMTP_PASSWORD or "",
             )
-            return
+        servidor.send_message(mensagem)
+
+
+async def _enviar_email(
+    settings: EmailSettings,
+    destinatario: str,
+    assunto: str,
+    conteudo_html: str,
+) -> None:
+    email_from = (
+        settings.EMAIL_FROM
+        or (
+            settings.SMTP_USERNAME
+            if settings.SMTP_HOST and not settings.RESEND_API_KEY
+            else None
+        )
+        or _DEFAULT_EMAIL_FROM
+    )
+    if settings.RESEND_API_KEY:
+        try:
+            async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
+                resposta = await client.post(
+                    _RESEND_URL,
+                    headers={
+                        "Authorization": f"Bearer {settings.RESEND_API_KEY}"
+                    },
+                    json={
+                        "from": email_from,
+                        "to": [destinatario],
+                        "subject": assunto,
+                        "html": conteudo_html,
+                    },
+                )
+            if resposta.status_code >= 400:
+                raise EmailDeliveryError(
+                    f"Resend retornou HTTP {resposta.status_code}: "
+                    f"{resposta.text}"
+                )
+        except httpx.HTTPError as erro:
+            raise EmailDeliveryError(
+                "Falha de comunicação com o Resend."
+            ) from erro
         logger.info(
-            "Resend respondeu status_code=%s para %s.",
-            resposta.status_code,
+            "E-mail enviado pelo Resend para %s, assunto=%s.",
             destinatario,
+            assunto,
         )
-    except httpx.HTTPError as erro:
-        logger.error(
-            "Erro HTTP ao enviar e-mail para %s: %s",
+        return
+
+    if settings.SMTP_HOST:
+        try:
+            await asyncio.to_thread(
+                _enviar_email_smtp,
+                settings,
+                email_from,
+                destinatario,
+                assunto,
+                conteudo_html,
+            )
+        except (OSError, smtplib.SMTPException, ValueError) as erro:
+            raise EmailDeliveryError(
+                f"Falha ao enviar e-mail via SMTP ({settings.SMTP_HOST})."
+            ) from erro
+        logger.info(
+            "E-mail enviado por SMTP para %s, assunto=%s.",
             destinatario,
-            erro,
-            exc_info=True,
+            assunto,
         )
-    except Exception:
-        logger.error(
-            "Falha inesperada ao enviar e-mail para %s.",
-            destinatario,
-            exc_info=True,
+        return
+
+    raise EmailDeliveryError(
+        "Nenhum provedor configurado; defina RESEND_API_KEY ou SMTP_HOST."
+    )
+
+
+def _configuracao_email_para_notificacao(
+    contexto: str,
+) -> EmailSettings | None:
+    try:
+        settings = get_email_settings()
+    except ValueError:
+        logger.exception(
+            "Configuração inválida de e-mail; notificação não enviada (%s).",
+            contexto,
         )
+        return None
+    if not settings.RESEND_API_KEY and not settings.SMTP_HOST:
+        logger.warning(
+            "Nenhum provedor de e-mail configurado; defina RESEND_API_KEY "
+            "ou SMTP_HOST. Notificação não enviada (%s).",
+            contexto,
+        )
+        return None
+    return settings
+
+
+def _email_lojista(settings: EmailSettings, contexto: str) -> str | None:
+    destinatario = settings.LOJISTA_EMAIL or settings.ADMIN_EMAIL
+    if not destinatario:
+        logger.warning(
+            "Destinatário do lojista não configurado; defina LOJISTA_EMAIL "
+            "ou ADMIN_EMAIL. Notificação não enviada (%s).",
+            contexto,
+        )
+    return destinatario
+
+
+async def _enviar_notificacoes(
+    settings: EmailSettings,
+    dados_pedido_id: int,
+    destinatarios: list[tuple[str, str, str]],
+    contexto: str,
+    delay_entre_envios: float = 0,
+) -> None:
+    for indice, (destinatario, assunto, conteudo) in enumerate(destinatarios):
+        if indice and delay_entre_envios and settings.RESEND_API_KEY:
+            await asyncio.sleep(delay_entre_envios)
+        try:
+            await _enviar_email(settings, destinatario, assunto, conteudo)
+        except Exception:
+            logger.exception(
+                "Falha no envio de e-mail (%s) do pedido %s para %s.",
+                contexto,
+                dados_pedido_id,
+                destinatario,
+            )
 
 
 async def enviar_email_recuperacao_senha(
     destinatario: str,
     link_redefinicao: str,
 ) -> None:
-    api_key = os.getenv("RESEND_API_KEY", "").strip()
-    if not api_key:
-        raise EmailDeliveryError("RESEND_API_KEY não configurada.")
-
-    email_from = os.getenv("EMAIL_FROM", _DEFAULT_EMAIL_FROM).strip()
-    if not email_from:
-        email_from = _DEFAULT_EMAIL_FROM
+    try:
+        settings = get_email_settings()
+    except ValueError as erro:
+        raise EmailDeliveryError("SMTP_PORT inválida.") from erro
+    if not settings.RESEND_API_KEY and not settings.SMTP_HOST:
+        logger.warning(
+            "Nenhum provedor de e-mail configurado; defina RESEND_API_KEY "
+            "ou SMTP_HOST. E-mail de recuperação não enviado."
+        )
+        raise EmailDeliveryError(
+            "Defina RESEND_API_KEY ou SMTP_HOST para enviar e-mails."
+        )
     link = _escapar(link_redefinicao)
     conteudo = _layout_email(
         '<h1 style="color:#FFFFFF;">Redefinição de senha</h1>'
@@ -568,42 +778,34 @@ async def enviar_email_recuperacao_senha(
     )
 
     try:
-        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
-            resposta = await client.post(
-                _RESEND_URL,
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "from": email_from,
-                    "to": [destinatario],
-                    "subject": "Redefinição de senha - WM Imports",
-                    "html": conteudo,
-                },
-            )
-            resposta.raise_for_status()
-    except httpx.HTTPError as erro:
-        logger.error(
+        await _enviar_email(
+            settings,
+            destinatario,
+            "Redefinição de senha - WM Imports",
+            conteudo,
+        )
+    except Exception as erro:
+        logger.exception(
             "Não foi possível enviar e-mail de recuperação para %s.",
             destinatario,
-            exc_info=True,
         )
+        if isinstance(erro, EmailDeliveryError):
+            raise
         raise EmailDeliveryError(
             "Falha ao enviar o e-mail de recuperação."
         ) from erro
 
 
 async def enviar_notificacoes_pedido(dados: DadosPedidoEmail) -> None:
-    api_key = os.getenv("RESEND_API_KEY", "").strip()
-    if not api_key:
-        logger.warning(
-            "RESEND_API_KEY não configurada; e-mails do pedido %s não foram enviados.",
-            dados.pedido_id,
-        )
+    settings = _configuracao_email_para_notificacao(
+        f"pagamento confirmado, pedido {dados.pedido_id}"
+    )
+    if settings is None:
         return
-
-    email_from = os.getenv("EMAIL_FROM", _DEFAULT_EMAIL_FROM).strip()
-    if not email_from:
-        email_from = _DEFAULT_EMAIL_FROM
-
+    destinatario_lojista = _email_lojista(
+        settings,
+        f"pagamento confirmado, pedido {dados.pedido_id}",
+    )
     destinatarios = [
         (
             dados.cliente_email,
@@ -611,92 +813,113 @@ async def enviar_notificacoes_pedido(dados: DadosPedidoEmail) -> None:
             gerar_email_confirmacao_cliente(dados),
         )
     ]
-    email_lojista = os.getenv("LOJISTA_EMAIL", "").strip()
-    if email_lojista:
+    if destinatario_lojista:
         destinatarios.append(
             (
-                email_lojista,
+                destinatario_lojista,
                 assunto_alerta_lojista(dados),
                 gerar_email_alerta_lojista(dados),
             )
         )
-    else:
-        logger.warning(
-            "LOJISTA_EMAIL não configurado; alerta da venda do pedido %s não foi enviado.",
-            dados.pedido_id,
-        )
+    await _enviar_notificacoes(
+        settings,
+        dados.pedido_id,
+        destinatarios,
+        "pagamento confirmado",
+    )
 
-    try:
-        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
-            await asyncio.gather(
-                *(
-                    _enviar_email(client, api_key, email_from, destinatario, assunto, conteudo)
-                    for destinatario, assunto, conteudo in destinatarios
-                )
+
+async def enviar_notificacoes_novo_pedido(dados: DadosPedidoEmail) -> None:
+    contexto = f"novo pedido {dados.pedido_id}"
+    settings = _configuracao_email_para_notificacao(contexto)
+    if settings is None:
+        return
+    destinatario_lojista = _email_lojista(settings, contexto)
+    destinatarios = [
+        (
+            dados.cliente_email,
+            f"Pedido recebido - Pedido #{dados.pedido_id}",
+            gerar_email_novo_pedido_cliente(dados),
+        )
+    ]
+    if destinatario_lojista:
+        destinatarios.append(
+            (
+                destinatario_lojista,
+                f"Novo pedido recebido - Pedido #{dados.pedido_id}",
+                gerar_email_novo_pedido_lojista(dados),
             )
-    except httpx.HTTPError:
-        logger.exception(
-            "Falha ao inicializar o cliente Resend para o pedido %s.",
-            dados.pedido_id,
         )
-    except Exception:
-        logger.exception(
-            "Falha inesperada ao processar e-mails do pedido %s.",
-            dados.pedido_id,
+    await _enviar_notificacoes(
+        settings,
+        dados.pedido_id,
+        destinatarios,
+        "novo pedido",
+    )
+
+
+async def enviar_notificacao_status_pedido(
+    dados: DadosStatusPedidoEmail,
+) -> None:
+    contexto = f"atualização de status, pedido {dados.pedido_id}"
+    settings = _configuracao_email_para_notificacao(contexto)
+    if settings is None:
+        return
+    destinatario_lojista = _email_lojista(settings, contexto)
+    status_texto = {
+        "enviado": "enviado",
+        "entregue": "entregue",
+    }.get(dados.status_entrega, dados.status_entrega)
+    destinatarios = [
+        (
+            dados.cliente_email,
+            f"Pedido #{dados.pedido_id} {status_texto} - WM Imports",
+            gerar_email_status_pedido(dados),
         )
+    ]
+    if destinatario_lojista:
+        destinatarios.append(
+            (
+                destinatario_lojista,
+                f"Pedido #{dados.pedido_id} atualizado - WM Imports",
+                gerar_email_status_pedido(dados, para_lojista=True),
+            )
+        )
+    await _enviar_notificacoes(
+        settings,
+        dados.pedido_id,
+        destinatarios,
+        "atualização de status",
+    )
 
 
 async def enviar_notificacoes_cancelamento(
     dados: DadosPedidoCancelamentoEmail,
 ) -> None:
-    api_key = os.getenv("RESEND_API_KEY", "").strip()
-    if not api_key:
-        logger.warning(
-            "RESEND_API_KEY não configurada; e-mails de cancelamento do pedido "
-            "%s não foram enviados.",
-            dados.pedido_id,
-        )
+    contexto = f"cancelamento, pedido {dados.pedido_id}"
+    settings = _configuracao_email_para_notificacao(contexto)
+    if settings is None:
         return
-
-    email_from = os.getenv("EMAIL_FROM", _DEFAULT_EMAIL_FROM).strip()
-    if not email_from:
-        email_from = _DEFAULT_EMAIL_FROM
-    email_lojista = os.getenv("LOJISTA_EMAIL", "").strip()
-    if not email_lojista:
-        logger.warning(
-            "LOJISTA_EMAIL não configurado; aviso de cancelamento do pedido %s "
-            "não foi enviado ao lojista.",
-            dados.pedido_id,
+    destinatario_lojista = _email_lojista(settings, contexto)
+    destinatarios = [
+        (
+            dados.cliente_email,
+            assunto_cancelamento_cliente(dados),
+            gerar_email_cancelamento_cliente(dados),
         )
-
-    try:
-        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
-            await _enviar_email(
-                client,
-                api_key,
-                email_from,
-                dados.cliente_email,
-                assunto_cancelamento_cliente(dados),
-                gerar_email_cancelamento_cliente(dados),
+    ]
+    if destinatario_lojista:
+        destinatarios.append(
+            (
+                destinatario_lojista,
+                assunto_cancelamento_lojista(dados),
+                gerar_email_cancelamento_lojista(dados),
             )
-            if email_lojista:
-                await asyncio.sleep(0.6)
-                await _enviar_email(
-                    client,
-                    api_key,
-                    email_from,
-                    email_lojista,
-                    assunto_cancelamento_lojista(dados),
-                    gerar_email_cancelamento_lojista(dados),
-                )
-    except httpx.HTTPError:
-        logger.exception(
-            "Falha ao inicializar o cliente Resend para o cancelamento do "
-            "pedido %s.",
-            dados.pedido_id,
         )
-    except Exception:
-        logger.exception(
-            "Falha inesperada ao processar e-mails de cancelamento do pedido %s.",
-            dados.pedido_id,
-        )
+    await _enviar_notificacoes(
+        settings,
+        dados.pedido_id,
+        destinatarios,
+        "cancelamento",
+        delay_entre_envios=0.6,
+    )

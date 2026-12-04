@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 
+from app.core.config import get_email_settings
 from app.db.database import get_db
 from app.db.models import Usuario
 from app.schemas.usuario import (
@@ -117,8 +118,12 @@ async def solicitar_recuperacao_senha(
         or "http://localhost:5173"
     )
     reset_secret = get_password_reset_secret()
-    resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
-    if not resend_api_key and not reset_secret:
+    email_settings = get_email_settings()
+    if (
+        not email_settings.RESEND_API_KEY
+        and not email_settings.SMTP_HOST
+        and not reset_secret
+    ):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="O serviço de recuperação de senha não está configurado.",
