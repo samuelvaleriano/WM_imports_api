@@ -3,22 +3,57 @@ import html
 import ipaddress
 import logging
 import os
+import re
 import smtplib
 import ssl
 from dataclasses import dataclass
 from email.message import EmailMessage
+from html.parser import HTMLParser
 from typing import Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from app.core.config import EmailSettings, get_email_settings
+from app.core.config import (
+    EmailSettings,
+    StoreBrandSettings,
+    get_email_settings,
+    get_store_brand_settings,
+)
 
 
 logger = logging.getLogger("uvicorn.error")
 _RESEND_URL = "https://api.resend.com/emails"
-_DEFAULT_EMAIL_FROM = "WM Imports <onboarding@resend.dev>"
 _REQUEST_TIMEOUT = 5.0
+
+
+class _TextoEmailParser(HTMLParser):
+    _TAGS_DE_BLOCO = {"br", "div", "h1", "h2", "li", "p", "tr"}
+    _TAGS_DE_CELULA = {"td", "th"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.partes: list[str] = []
+        self.links: list[str | None] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._TAGS_DE_BLOCO:
+            self.partes.append("\n")
+        elif tag == "a":
+            self.links.append(dict(attrs).get("href"))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._TAGS_DE_BLOCO:
+            self.partes.append("\n")
+        elif tag in self._TAGS_DE_CELULA:
+            self.partes.append(" | ")
+        elif tag == "a" and self.links:
+            href = self.links.pop()
+            if href:
+                self.partes.append(f" ({href})")
+
+    def handle_data(self, data: str) -> None:
+        self.partes.append(data)
 
 
 class EmailDeliveryError(Exception):
@@ -83,6 +118,15 @@ def _escapar(valor: object) -> str:
     return html.escape(str(valor), quote=True)
 
 
+def _html_para_texto(conteudo_html: str) -> str:
+    parser = _TextoEmailParser()
+    parser.feed(conteudo_html)
+    texto = "".join(parser.partes)
+    texto = re.sub(r"[ \t\r\f\v]+", " ", texto)
+    texto = re.sub(r" *\n *", "\n", texto)
+    return re.sub(r"\n{3,}", "\n\n", texto).strip()
+
+
 def _formatar_moeda(valor: float) -> str:
     formatado = f"{valor:,.2f}"
     return f"R$ {formatado.replace(',', '_').replace('.', ',').replace('_', '.')}"
@@ -143,11 +187,11 @@ def _linhas_itens(dados: DadosPedidoEmail) -> str:
         subtotal = _formatar_moeda(item.subtotal)
         linhas.append(
             "<tr>"
-            f'<td style="padding:12px;border-bottom:1px solid #1F2937;color:#F9FAFB;">{nome}</td>'
-            f'<td style="padding:12px;border-bottom:1px solid #1F2937;color:#D1D5DB;">{tamanho}</td>'
-            f'<td style="padding:12px;border-bottom:1px solid #1F2937;color:#D1D5DB;text-align:center;">{quantidade}</td>'
-            f'<td style="padding:12px;border-bottom:1px solid #1F2937;color:#D1D5DB;text-align:right;">{unitario}</td>'
-            f'<td style="padding:12px;border-bottom:1px solid #1F2937;color:#F9FAFB;text-align:right;">{subtotal}</td>'
+            f'<td style="padding:12px;border-bottom:1px solid #232d38;color:#ffffff;">{nome}</td>'
+            f'<td style="padding:12px;border-bottom:1px solid #232d38;color:#cbd5e1;">{tamanho}</td>'
+            f'<td style="padding:12px;border-bottom:1px solid #232d38;color:#cbd5e1;text-align:center;">{quantidade}</td>'
+            f'<td style="padding:12px;border-bottom:1px solid #232d38;color:#cbd5e1;text-align:right;">{unitario}</td>'
+            f'<td style="padding:12px;border-bottom:1px solid #232d38;color:#ffffff;text-align:right;">{subtotal}</td>'
             "</tr>"
         )
     return "".join(linhas)
@@ -158,11 +202,11 @@ def _tabela_itens(dados: DadosPedidoEmail) -> str:
         '<table role="presentation" cellpadding="0" cellspacing="0" '
         'style="width:100%;border-collapse:collapse;margin:16px 0;">'
         "<thead><tr>"
-        '<th style="padding:10px 12px;color:#9CA3AF;text-align:left;border-bottom:1px solid #1F2937;">Item</th>'
-        '<th style="padding:10px 12px;color:#9CA3AF;text-align:left;border-bottom:1px solid #1F2937;">Tamanho</th>'
-        '<th style="padding:10px 12px;color:#9CA3AF;text-align:center;border-bottom:1px solid #1F2937;">Qtd.</th>'
-        '<th style="padding:10px 12px;color:#9CA3AF;text-align:right;border-bottom:1px solid #1F2937;">Unitário</th>'
-        '<th style="padding:10px 12px;color:#9CA3AF;text-align:right;border-bottom:1px solid #1F2937;">Subtotal</th>'
+        '<th style="padding:10px 12px;color:#cbd5e1;text-align:left;border-bottom:1px solid #232d38;">Item</th>'
+        '<th style="padding:10px 12px;color:#cbd5e1;text-align:left;border-bottom:1px solid #232d38;">Tamanho</th>'
+        '<th style="padding:10px 12px;color:#cbd5e1;text-align:center;border-bottom:1px solid #232d38;">Qtd.</th>'
+        '<th style="padding:10px 12px;color:#cbd5e1;text-align:right;border-bottom:1px solid #232d38;">Unitário</th>'
+        '<th style="padding:10px 12px;color:#cbd5e1;text-align:right;border-bottom:1px solid #232d38;">Subtotal</th>'
         "</tr></thead>"
         f"<tbody>{_linhas_itens(dados)}</tbody>"
         "</table>"
@@ -175,13 +219,13 @@ def _miniatura_item(item: ItemEmail) -> str:
         return (
             f'<img src="{_escapar(imagem_url)}" alt="{_escapar(item.nome)}" '
             'width="72" height="72" style="display:block;width:72px;height:72px;'
-            'object-fit:cover;border-radius:8px;border:1px solid #1F2937;">'
+            'object-fit:cover;border-radius:8px;border:1px solid #232d38;">'
         )
     return (
         '<table role="presentation" cellpadding="0" cellspacing="0" width="72" '
-        'height="72" style="width:72px;height:72px;background-color:#0B0F17;'
-        'border:1px solid #1F2937;border-radius:8px;">'
-        '<tr><td align="center" valign="middle" style="color:#10B981;'
+        'height="72" style="width:72px;height:72px;background-color:#0b0f14;'
+        'border:1px solid #232d38;border-radius:8px;">'
+        '<tr><td align="center" valign="middle" style="color:#10b981;'
         'font-size:15px;font-weight:700;">WM</td></tr></table>'
     )
 
@@ -196,18 +240,18 @@ def _linhas_itens_cliente(
         quantidade = _escapar(item.quantidade)
         linhas.append(
             '<tr><td width="88" valign="top" style="width:88px;padding:12px 8px 12px 0;'
-            'border-bottom:1px solid #1F2937;">'
+            'border-bottom:1px solid #232d38;">'
             f"{_miniatura_item(item)}</td>"
-            '<td valign="top" style="padding:12px 0;border-bottom:1px solid #1F2937;">'
+            '<td valign="top" style="padding:12px 0;border-bottom:1px solid #232d38;">'
             '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
             'style="width:100%;border-collapse:collapse;">'
-            f'<tr><td colspan="2" style="padding:0 0 7px;color:#F9FAFB;'
+            f'<tr><td colspan="2" style="padding:0 0 7px;color:#ffffff;'
             f'font-size:15px;font-weight:700;">{nome}</td></tr>'
-            f'<tr><td colspan="2" style="padding:0 0 7px;color:#D1D5DB;'
+            f'<tr><td colspan="2" style="padding:0 0 7px;color:#cbd5e1;'
             f'font-size:13px;">Tamanho: {tamanho} &nbsp;|&nbsp; Quantidade: {quantidade}</td></tr>'
-            f'<tr><td style="padding:0;color:#9CA3AF;font-size:12px;">'
+            f'<tr><td style="padding:0;color:#cbd5e1;font-size:12px;">'
             f'Unitário: {_formatar_moeda(item.preco_unitario)}</td>'
-            f'<td align="right" style="padding:0;color:#10B981;font-size:13px;'
+            f'<td align="right" style="padding:0;color:#10b981;font-size:13px;'
             f'font-weight:700;">Subtotal: {_formatar_moeda(item.subtotal)}</td></tr>'
             "</table></td></tr>"
         )
@@ -226,54 +270,66 @@ def _tabela_itens_cliente(
 
 def _linha_informacao(rotulo: str, valor: str) -> str:
     return (
-        '<tr><td valign="top" style="padding:8px 10px 8px 0;color:#9CA3AF;'
+        '<tr><td valign="top" style="padding:8px 10px 8px 0;color:#cbd5e1;'
         'font-size:13px;">'
         f"{_escapar(rotulo)}</td>"
-        '<td valign="top" style="padding:8px 0;color:#F9FAFB;font-size:13px;'
+        '<td valign="top" style="padding:8px 0;color:#ffffff;font-size:13px;'
         'line-height:1.5;">'
         f"{_escapar(valor)}</td></tr>"
     )
 
 
-def _layout_email(conteudo: str) -> str:
-    return (
-        '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        "</head>"
-        '<body style="margin:0;padding:24px 12px;background-color:#0B0F17;'
-        'font-family:Arial,Helvetica,sans-serif;color:#F9FAFB;">'
-        '<table role="presentation" cellpadding="0" cellspacing="0" '
-        'style="width:100%;max-width:680px;margin:0 auto;background-color:#111827;'
-        'border:1px solid #1F2937;border-radius:12px;">'
-        '<tr><td style="padding:28px 24px;">'
-        '<div style="font-size:21px;font-weight:700;letter-spacing:1px;color:#FFFFFF;">'
-        "WM_IMPORTS</div>"
-        f"{conteudo}"
-        '<p style="margin:28px 0 0;color:#9CA3AF;font-size:13px;">'
-        "Equipe WM Imports</p>"
-        "</td></tr></table></body></html>"
+def _layout_email(
+    conteudo: str,
+    conteudo_em_linhas: bool = False,
+) -> str:
+    brand: StoreBrandSettings = get_store_brand_settings()
+    nome_loja = _escapar(brand.STORE_NAME)
+    logo = (
+        f'<img src="{_escapar(brand.STORE_LOGO_URL)}" alt="Logo de {nome_loja}" '
+        'width="72" height="72" style="display:block;width:72px;height:72px;'
+        'margin:0 auto 12px;border:2px solid #10b981;border-radius:50%;'
+        'object-fit:cover;">'
+        if brand.STORE_LOGO_URL
+        else ""
     )
-
-
-def _layout_email_tabelar(conteudo: str) -> str:
+    corpo = (
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
+        'width="100%" style="width:100%;border-collapse:collapse;">'
+        f"<tbody>{conteudo}</tbody></table>"
+        if conteudo_em_linhas
+        else (
+            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
+            'width="100%" style="width:100%;border-collapse:collapse;">'
+            f'<tr><td style="padding:8px 0;color:#cbd5e1;">{conteudo}</td></tr>'
+            "</table>"
+        )
+    )
     return (
         '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         "</head>"
-        '<body style="margin:0;padding:24px 12px;background-color:#0B0F17;'
-        'font-family:Arial,Helvetica,sans-serif;color:#F9FAFB;">'
-        '<table role="presentation" cellpadding="0" cellspacing="0" '
-        'width="100%" style="width:100%;max-width:680px;margin:0 auto;'
-        'background-color:#111827;border:1px solid #1F2937;border-radius:12px;">'
-        '<tr><td style="padding:24px;">'
-        '<table role="presentation" cellpadding="0" cellspacing="0" '
+        '<body bgcolor="#0b0f14" style="margin:0;padding:24px 12px;'
+        'background-color:#0b0f14;font-family:Arial,Helvetica,sans-serif;'
+        'color:#cbd5e1;">'
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
+        'width="100%" bgcolor="#0b0f14" style="width:100%;background-color:#0b0f14;">'
+        '<tr><td align="center" style="padding:0;">'
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
+        'width="680" bgcolor="#141a21" style="width:100%;max-width:680px;'
+        'background-color:#141a21;border:1px solid #232d38;border-radius:12px;">'
+        '<tr><td style="padding:28px 24px;">'
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
         'width="100%" style="width:100%;border-collapse:collapse;">'
-        '<tr><td style="padding:0 0 18px;color:#FFFFFF;font-size:21px;'
-        'font-weight:700;letter-spacing:1px;">WM_IMPORTS</td></tr>'
-        f"{conteudo}"
-        '<tr><td style="padding:24px 0 0;color:#9CA3AF;font-size:13px;">'
-        "Equipe WM Imports</td></tr>"
-        "</table></td></tr></table></body></html>"
+        f'<tr><td align="center" style="padding:0 0 24px;color:#ffffff;'
+        f'font-size:21px;font-weight:700;letter-spacing:1px;">{logo}'
+        f"{nome_loja}</td></tr></table>"
+        f"{corpo}"
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
+        'width="100%" style="width:100%;border-collapse:collapse;">'
+        f'<tr><td style="padding:28px 0 0;color:#cbd5e1;font-size:13px;">'
+        f"Equipe {nome_loja}</td></tr></table>"
+        "</td></tr></table></td></tr></table></body></html>"
     )
 
 
@@ -281,9 +337,9 @@ def _secao_email_lojista(titulo: str, conteudo: str) -> str:
     return (
         '<tr><td style="padding:10px 0;">'
         '<table role="presentation" cellpadding="0" cellspacing="0" '
-        'width="100%" style="width:100%;background-color:#0B0F17;'
-        'border:1px solid #1F2937;border-radius:8px;">'
-        f'<tr><td style="padding:14px 16px 8px;color:#10B981;'
+        'width="100%" style="width:100%;background-color:#0b0f14;'
+        'border:1px solid #232d38;border-radius:8px;">'
+        f'<tr><td style="padding:14px 16px 8px;color:#10b981;'
         f'font-size:14px;font-weight:700;">{_escapar(titulo)}</td></tr>'
         f'<tr><td style="padding:4px 16px 14px;">{conteudo}</td></tr>'
         "</table></td></tr>"
@@ -295,17 +351,17 @@ def gerar_email_confirmacao_cliente(dados: DadosPedidoEmail) -> str:
     transacao = dados.mp_transaction_id or "Não informado"
     conteudo = (
         '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
-        'border-radius:20px;background-color:#064E3B;color:#6EE7B7;'
+        'border-radius:20px;background-color:#10b981;color:#052e16;'
         'font-size:13px;font-weight:700;">Pagamento Confirmado</div>'
-        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f'<h1 style="margin:22px 0 10px;color:#ffffff;font-size:23px;">'
         f'Olá, {_escapar(dados.cliente_nome)}!</h1>'
-        f'<p style="margin:0;color:#D1D5DB;line-height:1.6;">'
-        f'Seu pedido <strong style="color:#FFFFFF;">#{dados.pedido_id}</strong> '
+        f'<p style="margin:0;color:#cbd5e1;line-height:1.6;">'
+        f'Seu pedido <strong style="color:#ffffff;">#{dados.pedido_id}</strong> '
         "foi confirmado. Confira os detalhes:</p>"
         f"{_tabela_itens_cliente(dados)}"
-        '<div style="margin-top:20px;padding:16px;background-color:#0B0F17;'
-        'border:1px solid #1F2937;border-radius:8px;">'
-        '<div style="margin-bottom:8px;color:#9CA3AF;font-size:13px;'
+        '<div style="margin-top:20px;padding:16px;background-color:#0b0f14;'
+        'border:1px solid #232d38;border-radius:8px;">'
+        '<div style="margin-bottom:8px;color:#cbd5e1;font-size:13px;'
         'font-weight:700;">Informações da compra</div>'
         '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
         'style="width:100%;border-collapse:collapse;">'
@@ -315,9 +371,9 @@ def gerar_email_confirmacao_cliente(dados: DadosPedidoEmail) -> str:
         f"{_linha_informacao('Código da transação', transacao)}"
         f"{_linha_informacao('Endereço de entrega', endereco)}"
         "</table>"
-        '<p style="margin:16px 0 0;padding-top:14px;border-top:1px solid #1F2937;'
-        'text-align:right;color:#D1D5DB;">Total pago: '
-        f'<strong style="color:#10B981;font-size:20px;">'
+        '<p style="margin:16px 0 0;padding-top:14px;border-top:1px solid #232d38;'
+        'text-align:right;color:#cbd5e1;">Total pago: '
+        f'<strong style="color:#10b981;font-size:20px;">'
         f"{_formatar_moeda(dados.total)}</strong></p></div>"
     )
     return _layout_email(conteudo)
@@ -326,18 +382,18 @@ def gerar_email_confirmacao_cliente(dados: DadosPedidoEmail) -> str:
 def gerar_email_novo_pedido_cliente(dados: DadosPedidoEmail) -> str:
     conteudo = (
         '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
-        'border-radius:20px;background-color:#1F2937;color:#D1D5DB;'
+        'border-radius:20px;background-color:#10b981;color:#052e16;'
         'font-size:13px;font-weight:700;">PEDIDO RECEBIDO</div>'
-        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f'<h1 style="margin:22px 0 10px;color:#ffffff;font-size:23px;">'
         f'Olá, {_escapar(dados.cliente_nome)}!</h1>'
-        '<p style="margin:0;color:#D1D5DB;line-height:1.6;">'
-        f'Recebemos seu pedido <strong style="color:#FFFFFF;">'
+        '<p style="margin:0;color:#cbd5e1;line-height:1.6;">'
+        f'Recebemos seu pedido <strong style="color:#ffffff;">'
         f'#{dados.pedido_id}</strong>. O pagamento está aguardando confirmação.'
         '</p>'
         f"{_tabela_itens_cliente(dados)}"
-        '<p style="margin:16px 0 0;text-align:right;color:#D1D5DB;">'
+        '<p style="margin:16px 0 0;text-align:right;color:#cbd5e1;">'
         "Total do pedido: "
-        f'<strong style="color:#10B981;font-size:20px;">'
+        f'<strong style="color:#10b981;font-size:20px;">'
         f"{_formatar_moeda(dados.total)}</strong></p>"
     )
     return _layout_email(conteudo)
@@ -346,10 +402,10 @@ def gerar_email_novo_pedido_cliente(dados: DadosPedidoEmail) -> str:
 def gerar_email_novo_pedido_lojista(dados: DadosPedidoEmail) -> str:
     conteudo = (
         '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
-        'border-radius:20px;background-color:#1F2937;color:#D1D5DB;'
+        'border-radius:20px;background-color:#10b981;color:#052e16;'
         'font-size:13px;font-weight:700;">NOVO PEDIDO • AGUARDANDO PAGAMENTO'
         '</div>'
-        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f'<h1 style="margin:22px 0 10px;color:#ffffff;font-size:23px;">'
         f'Pedido #{dados.pedido_id}</h1>'
         '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
         'style="width:100%;border-collapse:collapse;">'
@@ -360,9 +416,9 @@ def gerar_email_novo_pedido_lojista(dados: DadosPedidoEmail) -> str:
         f"{_linha_informacao('Endereço de entrega', dados.endereco_entrega or 'Retirada na loja')}"
         "</table>"
         f"{_tabela_itens_cliente(dados)}"
-        '<p style="margin:16px 0 0;text-align:right;color:#D1D5DB;">'
+        '<p style="margin:16px 0 0;text-align:right;color:#cbd5e1;">'
         "Total do pedido: "
-        f'<strong style="color:#10B981;font-size:20px;">'
+        f'<strong style="color:#10b981;font-size:20px;">'
         f"{_formatar_moeda(dados.total)}</strong></p>"
     )
     return _layout_email(conteudo)
@@ -378,12 +434,12 @@ def gerar_email_status_pedido(
     }.get(dados.status_entrega, dados.status_entrega)
     if para_lojista:
         saudacao = (
-            f'O pedido <strong style="color:#FFFFFF;">#{dados.pedido_id}</strong> '
+            f'O pedido <strong style="color:#ffffff;">#{dados.pedido_id}</strong> '
             f'de {_escapar(dados.cliente_nome)} {status_texto}.'
         )
     else:
         saudacao = (
-            f'Seu pedido <strong style="color:#FFFFFF;">#{dados.pedido_id}</strong> '
+            f'Seu pedido <strong style="color:#ffffff;">#{dados.pedido_id}</strong> '
             f'{status_texto}.'
         )
     titulo = (
@@ -393,15 +449,15 @@ def gerar_email_status_pedido(
     )
     conteudo = (
         '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
-        'border-radius:20px;background-color:#064E3B;color:#6EE7B7;'
+        'border-radius:20px;background-color:#10b981;color:#052e16;'
         'font-size:13px;font-weight:700;">ATUALIZAÇÃO DO PEDIDO</div>'
-        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f'<h1 style="margin:22px 0 10px;color:#ffffff;font-size:23px;">'
         f"{titulo}</h1>"
-        '<p style="margin:0;color:#D1D5DB;line-height:1.6;">'
+        '<p style="margin:0;color:#cbd5e1;line-height:1.6;">'
         f"{saudacao}</p>"
-        '<p style="margin:16px 0 0;text-align:right;color:#D1D5DB;">'
+        '<p style="margin:16px 0 0;text-align:right;color:#cbd5e1;">'
         "Total do pedido: "
-        f'<strong style="color:#10B981;font-size:20px;">'
+        f'<strong style="color:#10b981;font-size:20px;">'
         f"{_formatar_moeda(dados.total)}</strong></p>"
     )
     return _layout_email(conteudo)
@@ -420,17 +476,17 @@ def gerar_email_alerta_lojista(dados: DadosPedidoEmail) -> str:
     endereco_html = (
         '<table role="presentation" cellpadding="0" cellspacing="0" '
         'width="100%" style="width:100%;border-collapse:collapse;">'
-        '<tr><td style="padding:8px 0;color:#9CA3AF;font-size:13px;">'
+        '<tr><td style="padding:8px 0;color:#cbd5e1;font-size:13px;">'
         "Endereço completo de entrega</td></tr>"
-        f'<tr><td style="padding:12px;background-color:#111827;'
-        'border:1px solid #1F2937;border-radius:6px;color:#FFFFFF;'
+        f'<tr><td style="padding:12px;background-color:#141a21;'
+        'border:1px solid #232d38;border-radius:6px;color:#ffffff;'
         f'font-size:15px;line-height:1.5;">{_escapar(endereco)}</td></tr>'
         "</table>"
     )
     prazo_html = (
-        '<tr><td valign="top" style="padding:8px 10px 8px 0;color:#9CA3AF;'
+        '<tr><td valign="top" style="padding:8px 10px 8px 0;color:#cbd5e1;'
         'font-size:13px;">Data Limite de Entrega</td>'
-        '<td valign="top" style="padding:8px 0;color:#F59E0B;'
+        '<td valign="top" style="padding:8px 0;color:#10b981;'
         'font-size:13px;font-weight:700;">'
         f"{_escapar(limite_entrega)}</td></tr>"
     )
@@ -442,12 +498,12 @@ def gerar_email_alerta_lojista(dados: DadosPedidoEmail) -> str:
     conteudo = (
         '<tr><td style="padding:0 0 14px;">'
         '<table role="presentation" cellpadding="0" cellspacing="0">'
-        '<tr><td style="padding:7px 12px;background-color:#064E3B;'
-        'border-radius:20px;color:#6EE7B7;font-size:12px;font-weight:700;">'
+        '<tr><td style="padding:7px 12px;background-color:#10b981;'
+        'border-radius:20px;color:#052e16;font-size:12px;font-weight:700;">'
         "NOVA VENDA • AGUARDANDO ENVIO</td></tr></table></td></tr>"
-        f'<tr><td style="padding:0 0 4px;color:#FFFFFF;font-size:24px;'
+        f'<tr><td style="padding:0 0 4px;color:#ffffff;font-size:24px;'
         f'font-weight:700;">Pedido #{dados.pedido_id}</td></tr>'
-        f'<tr><td style="padding:0 0 14px;color:#9CA3AF;font-size:13px;">'
+        f'<tr><td style="padding:0 0 14px;color:#cbd5e1;font-size:13px;">'
         f'Data da compra: {_escapar(dados.data_hora_compra)}</td></tr>'
         + _secao_email_lojista(
             "1. Dados do Comprador e Entrega",
@@ -476,14 +532,14 @@ def gerar_email_alerta_lojista(dados: DadosPedidoEmail) -> str:
             f"{_linha_informacao('Data do pagamento', dados.data_pagamento or 'Não informada')}"
             f"{_linha_informacao('ID da transação do Mercado Pago', transacao)}"
             f"{frete_html}"
-            '<tr><td style="padding:14px 0 0;border-top:1px solid #1F2937;'
-            'color:#D1D5DB;font-size:14px;">Total Pago</td>'
-            f'<td align="right" style="padding:14px 0 0;border-top:1px solid #1F2937;'
-            f'color:#10B981;font-size:20px;font-weight:700;">'
+            '<tr><td style="padding:14px 0 0;border-top:1px solid #232d38;'
+            'color:#cbd5e1;font-size:14px;">Total Pago</td>'
+            f'<td align="right" style="padding:14px 0 0;border-top:1px solid #232d38;'
+            f'color:#10b981;font-size:20px;font-weight:700;">'
             f'{_formatar_moeda(dados.total)}</td></tr></table>',
         )
     )
-    return _layout_email_tabelar(conteudo)
+    return _layout_email(conteudo, conteudo_em_linhas=True)
 
 
 def assunto_alerta_lojista(dados: DadosPedidoEmail) -> str:
@@ -517,17 +573,17 @@ def gerar_email_cancelamento_cliente(
     )
     conteudo = (
         '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
-        'border-radius:20px;background-color:#7F1D1D;color:#FECACA;'
+        'border-radius:20px;background-color:#10b981;color:#052e16;'
         'font-size:13px;font-weight:700;">Pedido Cancelado</div>'
-        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f'<h1 style="margin:22px 0 10px;color:#ffffff;font-size:23px;">'
         f'Olá, {_escapar(dados.cliente_nome)}!</h1>'
-        '<p style="margin:0;color:#D1D5DB;line-height:1.6;">'
-        f'Seu pedido <strong style="color:#FFFFFF;">#{dados.pedido_id}</strong> '
+        '<p style="margin:0;color:#cbd5e1;line-height:1.6;">'
+        f'Seu pedido <strong style="color:#ffffff;">#{dados.pedido_id}</strong> '
         "foi cancelado.</p>"
         f"{_tabela_itens_cliente(dados)}"
-        '<div style="margin-top:20px;padding:16px;background-color:#0B0F17;'
-        'border:1px solid #1F2937;border-radius:8px;">'
-        '<div style="margin-bottom:8px;color:#9CA3AF;font-size:13px;'
+        '<div style="margin-top:20px;padding:16px;background-color:#0b0f14;'
+        'border:1px solid #232d38;border-radius:8px;">'
+        '<div style="margin-bottom:8px;color:#cbd5e1;font-size:13px;'
         'font-weight:700;">Informações do cancelamento</div>'
         '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
         'style="width:100%;border-collapse:collapse;">'
@@ -535,12 +591,12 @@ def gerar_email_cancelamento_cliente(
         f"{_linha_informacao('Data do cancelamento', dados.data_cancelamento)}"
         f"{motivo}"
         "</table>"
-        '<p style="margin:16px 0 0;padding-top:14px;border-top:1px solid #1F2937;'
-        'color:#FECACA;line-height:1.6;">'
+        '<p style="margin:16px 0 0;padding-top:14px;border-top:1px solid #232d38;'
+        'color:#cbd5e1;line-height:1.6;">'
         f"{_escapar(aviso_estorno)}</p>"
-        '<p style="margin:14px 0 0;text-align:right;color:#D1D5DB;">'
+        '<p style="margin:14px 0 0;text-align:right;color:#cbd5e1;">'
         "Total do pedido: "
-        f'<strong style="color:#FCA5A5;font-size:20px;">'
+        f'<strong style="color:#10b981;font-size:20px;">'
         f"{_formatar_moeda(dados.total)}</strong></p></div>"
     )
     return _layout_email(conteudo)
@@ -561,31 +617,31 @@ def gerar_email_cancelamento_lojista(
     )
     conteudo = (
         '<div style="display:inline-block;margin-top:18px;padding:7px 12px;'
-        'border-radius:20px;background-color:#7F1D1D;color:#FECACA;'
+        'border-radius:20px;background-color:#10b981;color:#052e16;'
         'font-size:13px;font-weight:700;">Venda Cancelada</div>'
-        f'<h1 style="margin:22px 0 10px;color:#FFFFFF;font-size:23px;">'
+        f'<h1 style="margin:22px 0 10px;color:#ffffff;font-size:23px;">'
         f'Pedido #{dados.pedido_id}</h1>'
-        '<p style="margin:0;color:#D1D5DB;line-height:1.7;">'
-        f'<strong style="color:#FFFFFF;">Comprador:</strong> '
+        '<p style="margin:0;color:#cbd5e1;line-height:1.7;">'
+        f'<strong style="color:#ffffff;">Comprador:</strong> '
         f'{_escapar(dados.cliente_nome)}<br>'
-        f'<strong style="color:#FFFFFF;">E-mail:</strong> '
+        f'<strong style="color:#ffffff;">E-mail:</strong> '
         f'{_escapar(dados.cliente_email)}</p>'
         f"{_tabela_itens_cliente(dados)}"
-        '<div style="margin-top:20px;padding:16px;background-color:#0B0F17;'
-        'border:1px solid #1F2937;border-radius:8px;">'
-        '<div style="margin-bottom:8px;color:#9CA3AF;font-size:13px;'
+        '<div style="margin-top:20px;padding:16px;background-color:#0b0f14;'
+        'border:1px solid #232d38;border-radius:8px;">'
+        '<div style="margin-bottom:8px;color:#cbd5e1;font-size:13px;'
         'font-weight:700;">Informações do cancelamento</div>'
         '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
         'style="width:100%;border-collapse:collapse;">'
         f"{_linha_informacao('Data do cancelamento', dados.data_cancelamento)}"
         f"{motivo}"
         "</table>"
-        '<p style="margin:16px 0 0;padding-top:14px;border-top:1px solid #1F2937;'
-        'color:#FCA5A5;line-height:1.6;">'
+        '<p style="margin:16px 0 0;padding-top:14px;border-top:1px solid #232d38;'
+        'color:#10b981;line-height:1.6;">'
         f"{_escapar(aviso_estoque)}</p>"
-        '<p style="margin:14px 0 0;text-align:right;color:#D1D5DB;">'
+        '<p style="margin:14px 0 0;text-align:right;color:#cbd5e1;">'
         "Total do pedido: "
-        f'<strong style="color:#FCA5A5;font-size:20px;">'
+        f'<strong style="color:#10b981;font-size:20px;">'
         f"{_formatar_moeda(dados.total)}</strong></p></div>"
     )
     return _layout_email(conteudo)
@@ -605,7 +661,7 @@ def _enviar_email_smtp(
     mensagem["From"] = email_from
     mensagem["To"] = destinatario
     mensagem["Subject"] = assunto
-    mensagem.set_content("Este e-mail contém uma versão HTML.")
+    mensagem.set_content(_html_para_texto(conteudo_html))
     mensagem.add_alternative(conteudo_html, subtype="html")
 
     smtp_ssl = settings.SMTP_PORT == 465
@@ -631,15 +687,14 @@ async def _enviar_email(
     assunto: str,
     conteudo_html: str,
 ) -> None:
-    email_from = (
-        settings.EMAIL_FROM
-        or (
-            settings.SMTP_USERNAME
-            if settings.SMTP_HOST and not settings.RESEND_API_KEY
-            else None
-        )
-        or _DEFAULT_EMAIL_FROM
+    brand = get_store_brand_settings()
+    email_from = settings.EMAIL_FROM or (
+        settings.SMTP_USERNAME
+        if settings.SMTP_HOST and not settings.RESEND_API_KEY
+        else None
     )
+    if not email_from:
+        email_from = f"{brand.STORE_NAME} <onboarding@resend.dev>"
     if settings.RESEND_API_KEY:
         try:
             async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
@@ -653,6 +708,7 @@ async def _enviar_email(
                         "to": [destinatario],
                         "subject": assunto,
                         "html": conteudo_html,
+                        "text": _html_para_texto(conteudo_html),
                     },
                 )
             if resposta.status_code >= 400:
@@ -768,12 +824,14 @@ async def enviar_email_recuperacao_senha(
         )
     link = _escapar(link_redefinicao)
     conteudo = _layout_email(
-        '<h1 style="color:#FFFFFF;">Redefinição de senha</h1>'
-        '<p style="color:#D1D5DB;line-height:1.7;">'
+        '<h1 style="color:#ffffff;">Redefinição de senha</h1>'
+        '<p style="color:#cbd5e1;line-height:1.7;">'
         "Recebemos uma solicitação para redefinir a senha da sua conta. "
         "Use o link abaixo em até 15 minutos:</p>"
-        f'<p><a href="{link}" style="color:#10B981;">Redefinir senha</a></p>'
-        '<p style="color:#9CA3AF;">Se você não solicitou essa alteração, '
+        f'<p><a href="{link}" style="display:inline-block;padding:12px 20px;'
+        'background-color:#10b981;color:#052e16;border-radius:6px;'
+        'font-weight:700;text-decoration:none;">Redefinir senha</a></p>'
+        '<p style="color:#cbd5e1;">Se você não solicitou essa alteração, '
         "ignore este e-mail.</p>"
     )
 

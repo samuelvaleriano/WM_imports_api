@@ -10,6 +10,7 @@ from app.services.email_service import (
     assunto_cancelamento_cliente,
     assunto_cancelamento_lojista,
     enviar_notificacao_status_pedido,
+    enviar_email_recuperacao_senha,
     enviar_notificacoes_cancelamento,
     enviar_notificacoes_novo_pedido,
     enviar_notificacoes_pedido,
@@ -109,6 +110,26 @@ class EmailServiceTemplateTests(unittest.TestCase):
         self.assertIn("28/11/2026 às 23:00", conteudo)
         self.assertIn("Rua &lt;A&gt;, 123", conteudo)
         self.assertNotIn("<script>", conteudo)
+
+    def test_brand_layout_includes_palette_and_configured_circular_logo(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "STORE_LOGO_URL": "https://cdn.example.com/wm-logo.png",
+                "STORE_NAME": "WM Imports Store",
+            },
+            clear=True,
+        ):
+            conteudo = self._html(None)
+
+        self.assertIn('src="https://cdn.example.com/wm-logo.png"', conteudo)
+        self.assertIn('width="72" height="72"', conteudo)
+        self.assertIn("border:2px solid #10b981;border-radius:50%", conteudo)
+        self.assertIn("#0b0f14", conteudo)
+        self.assertIn("#141a21", conteudo)
+        self.assertIn("#232d38", conteudo)
+        self.assertIn("#10b981", conteudo)
+        self.assertIn("WM Imports Store", conteudo)
 
     def test_customer_email_shows_monogram_for_missing_or_local_images(self):
         for imagem_url in (
@@ -248,8 +269,9 @@ class EmailServiceTemplateTests(unittest.TestCase):
             "Venda Cancelada - Pedido #42 - WM Imports",
         )
         for conteudo in (html_cliente, html_lojista):
-            self.assertIn("#0B0F17", conteudo)
-            self.assertIn("#111827", conteudo)
+            self.assertIn("#0b0f14", conteudo)
+            self.assertIn("#141a21", conteudo)
+            self.assertIn("#10b981", conteudo)
             self.assertIn(
                 '<img src="https://cdn.example.com/camisa.png"',
                 conteudo,
@@ -331,6 +353,8 @@ class EmailServiceTemplateTests(unittest.TestCase):
             [request["json"]["to"][0] for request in _MockEmailClient.requests],
             ["ana@example.com", "admin@example.com"],
         )
+        self.assertIn("text", _MockEmailClient.requests[0]["json"])
+        self.assertIn("Pagamento Confirmado", _MockEmailClient.requests[0]["json"]["text"])
 
     def test_new_order_notifications_use_smtp_fallback_for_both_recipients(self):
         dados = self._dados_nova_venda(None)
@@ -361,6 +385,10 @@ class EmailServiceTemplateTests(unittest.TestCase):
         )
         self.assertIn("Pedido recebido", _MockSMTP.messages[0]["Subject"])
         self.assertIn("Novo pedido recebido", _MockSMTP.messages[1]["Subject"])
+        self.assertIn(
+            "PEDIDO RECEBIDO",
+            _MockSMTP.messages[0].get_body(preferencelist=("plain",)).get_content(),
+        )
         self.assertTrue(all(connection.tls_context for connection in _MockSMTP.connections))
         self.assertTrue(
             all(
@@ -397,6 +425,35 @@ class EmailServiceTemplateTests(unittest.TestCase):
             ["ana@example.com", "lojista@example.com"],
         )
         self.assertIn("está a caminho", _MockEmailClient.requests[0]["json"]["html"])
+
+    def test_password_reset_email_has_brand_and_plain_text_payload(self):
+        _MockEmailClient.requests = []
+        with patch.dict(
+            "os.environ",
+            {
+                "RESEND_API_KEY": "re_test_key",
+                "STORE_LOGO_URL": "https://cdn.example.com/wm-logo.png",
+                "STORE_NAME": "WM Imports Store",
+            },
+            clear=True,
+        ), patch(
+            "app.services.email_service.httpx.AsyncClient",
+            _MockEmailClient,
+        ):
+            asyncio.run(
+                enviar_email_recuperacao_senha(
+                    "ana@example.com",
+                    "https://store.example.com/redefinir-senha?token=abc",
+                )
+            )
+
+        payload = _MockEmailClient.requests[0]["json"]
+        self.assertIn("WM Imports Store", payload["html"])
+        self.assertIn('src="https://cdn.example.com/wm-logo.png"', payload["html"])
+        self.assertIn("#141a21", payload["html"])
+        self.assertIn("#10b981", payload["html"])
+        self.assertIn("Redefinir senha", payload["text"])
+        self.assertIn("https://store.example.com/redefinir-senha", payload["text"])
 
     def test_missing_email_provider_logs_required_configuration(self):
         dados = self._dados_nova_venda(None)

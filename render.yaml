@@ -34,6 +34,10 @@ services:
         sync: false
       - key: SMTP_USE_TLS
         value: "true"
+      - key: STORE_LOGO_URL
+        sync: false
+      - key: STORE_NAME
+        value: WM Imports
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY

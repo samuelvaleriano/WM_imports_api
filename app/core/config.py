@@ -23,6 +23,12 @@ class EmailSettings:
     LOJISTA_EMAIL: str | None = None
 
 
+@dataclass(frozen=True)
+class StoreBrandSettings:
+    STORE_LOGO_URL: str | None = None
+    STORE_NAME: str = "WM Imports"
+
+
 DEFAULT_CORS_ORIGINS = (
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -65,6 +71,13 @@ def get_email_settings() -> EmailSettings:
         EMAIL_FROM=os.getenv("EMAIL_FROM", "").strip() or None,
         ADMIN_EMAIL=os.getenv("ADMIN_EMAIL", "").strip() or None,
         LOJISTA_EMAIL=os.getenv("LOJISTA_EMAIL", "").strip() or None,
+    )
+
+
+def get_store_brand_settings() -> StoreBrandSettings:
+    return StoreBrandSettings(
+        STORE_LOGO_URL=os.getenv("STORE_LOGO_URL", "").strip() or None,
+        STORE_NAME=os.getenv("STORE_NAME", "").strip() or "WM Imports",
     )
 
 
