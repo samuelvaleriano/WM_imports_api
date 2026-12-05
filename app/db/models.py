@@ -12,7 +12,7 @@ from sqlalchemy import (
     DateTime,
 )
 from sqlalchemy.sql import func
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, validates
 from app.db.database import Base
 
 class TamanhoEnum(str, enum.Enum):
@@ -59,6 +59,10 @@ class Categoria(Base):
 
     subcategorias = relationship("Subcategoria", back_populates="categoria", cascade="all, delete-orphan")
 
+    @validates("nome")
+    def normalizar_nome(self, _key: str, valor: str) -> str:
+        return " ".join(valor.strip().split())
+
 class Subcategoria(Base):
     __tablename__ = "subcategorias"
 
@@ -69,6 +73,10 @@ class Subcategoria(Base):
 
     categoria = relationship("Categoria", back_populates="subcategorias")
     times = relationship("Time", back_populates="subcategoria", cascade="all, delete-orphan")
+
+    @validates("nome")
+    def normalizar_nome(self, _key: str, valor: str) -> str:
+        return " ".join(valor.strip().split())
 
 class Time(Base):
     __tablename__ = "times"

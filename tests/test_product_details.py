@@ -214,6 +214,47 @@ class ProductDetailsTests(unittest.TestCase):
             self.assertEqual(categoria.nome, nome)
             self.assertEqual(categoria.slug, slug)
 
+        categoria = Categoria(
+            nome="  Campeonato   Mundial ",
+            slug="campeonato-mundial",
+        )
+        subcategoria = Subcategoria(
+            categoria=categoria,
+            nome="  Divisão   Aberta ",
+            slug="divisao-aberta",
+        )
+        self.assertEqual(categoria.nome, "Campeonato Mundial")
+        self.assertEqual(subcategoria.nome, "Divisão Aberta")
+
+    def test_public_product_listing_matches_category_and_subcategory_without_accents(self):
+        categoria = Categoria(nome="Brasileirão", slug="brasileirao")
+        subcategoria = Subcategoria(
+            categoria=categoria,
+            nome="Série A",
+            slug="serie-a",
+        )
+        time = Time(
+            subcategoria=subcategoria,
+            nome="Flamengo",
+            slug="flamengo",
+        )
+        produto = Produto(
+            time=time,
+            nome="Camisa",
+            preco=99.9,
+            imagem_capa="camisa.jpg",
+        )
+        self.session.add(produto)
+        self.session.commit()
+
+        response = self.client.get(
+            "/api/v1/produtos/",
+            params={"categoria": "BRASILEIRAO", "subcategoria": "serie a"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([item["id"] for item in response.json()], [produto.id])
+
     @patch("app.api.v1.produtos.upload_product_image", new_callable=AsyncMock)
     def test_create_products_with_multiple_images_in_feminino_and_retro(
         self, upload

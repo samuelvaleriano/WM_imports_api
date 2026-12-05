@@ -78,7 +78,7 @@ class CategoriaBase(BaseModel):
     @field_validator("nome")
     @classmethod
     def normalizar_nome(cls, valor: str) -> str:
-        valor = " ".join(valor.split())
+        valor = " ".join(valor.strip().split())
         if not valor:
             raise ValueError("O nome da categoria não pode ser vazio.")
         return valor

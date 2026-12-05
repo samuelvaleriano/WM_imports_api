@@ -1,4 +1,5 @@
 import json
+import unicodedata
 from typing import List, Optional, Type, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -33,6 +34,33 @@ router = APIRouter(
 MAX_PRODUCT_IMAGES = 8
 MAX_IMAGE_SIZE = 15 * 1024 * 1024
 ProductSchema = TypeVar("ProductSchema", bound=BaseModel)
+
+
+def _normalize_catalog_value(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value.strip())
+    without_accents = "".join(
+        character
+        for character in decomposed
+        if not unicodedata.combining(character)
+    )
+    return " ".join(without_accents.casefold().split())
+
+
+def _matching_catalog_ids(
+    db: Session,
+    model: Type[Categoria] | Type[Subcategoria],
+    value: str,
+) -> List[int]:
+    normalized_value = _normalize_catalog_value(value)
+    return [
+        item.id
+        for item in db.query(model).all()
+        if normalized_value
+        in {
+            _normalize_catalog_value(item.nome),
+            _normalize_catalog_value(item.slug),
+        }
+    ]
 
 
 def _validate_payload(schema: Type[ProductSchema], payload: object) -> ProductSchema:
@@ -164,20 +192,14 @@ def listar_produtos(
         query = query.join(Produto.time).join(Time.subcategoria).join(Subcategoria.categoria)
 
     if categoria and categoria.strip():
-        valor_categoria = categoria.strip()
         query = query.filter(
-            or_(
-                Categoria.slug == valor_categoria,
-                Categoria.nome.ilike(valor_categoria)
-            )
+            Categoria.id.in_(_matching_catalog_ids(db, Categoria, categoria))
         )
 
     if subcategoria and subcategoria.strip():
-        valor_subcategoria = subcategoria.strip()
         query = query.filter(
-            or_(
-                Subcategoria.slug == valor_subcategoria,
-                Subcategoria.nome.ilike(valor_subcategoria)
+            Subcategoria.id.in_(
+                _matching_catalog_ids(db, Subcategoria, subcategoria)
             )
         )
 
