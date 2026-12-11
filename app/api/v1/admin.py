@@ -163,7 +163,6 @@ async def fazer_upload_imagem(
 @router.get("/hero-banner", response_model=HeroBannerResponse)
 def obter_hero_banner(
     db: Session = Depends(get_db),
-    _admin: Usuario = Depends(require_admin),
 ):
     banners = db.query(HeroBanner).order_by(HeroBanner.id).all()
     return {"campanhas": banners}
